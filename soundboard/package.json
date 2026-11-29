@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Server-side soundboard for Stoat: a bot account joins a voice channel and plays sounds for everyone.",
+  "license": "AGPL-3.0-only",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

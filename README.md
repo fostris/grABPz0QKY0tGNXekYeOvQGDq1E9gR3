@@ -122,4 +122,8 @@ curl -s https://mystoat53382472.duckdns.org/soundboard/api/health
 
 ## Лицензия
 
-[Apache License 2.0](LICENSE).
+[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0).
+
+Проект — модифицированное сетевое приложение, поэтому по §13 лицензии
+исходники доступны всем, кто им пользуется:
+<https://github.com/fostris/grABPz0QKY0tGNXekYeOvQGDq1E9gR3>.
