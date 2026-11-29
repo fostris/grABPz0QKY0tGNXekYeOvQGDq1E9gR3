@@ -23,7 +23,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.SOUNDBOARD_WEB_DIR || "/app/dist_injected";
-const TAG = "soundboard-patch-6";
+const TAG = "soundboard-patch-7";
 const MARK = "__stoatSoundboardPatch";
 const BOT_ID = process.env.SOUNDBOARD_BOT_USER_ID || "01M8HHWR1FNAY1REAYEHNFRXK6";
 
@@ -133,6 +133,9 @@ const SNIPPET = String.raw`(() => {
 		'.modal-card label{display:block;margin-bottom:8px;opacity:.8}',
 		'.modal-card input{display:block;width:100%;margin-top:3px;padding:7px 8px;border-radius:8px;border:1px solid rgba(255,255,255,.14);background:#15151a;color:#eee;font:inherit;font-size:12px;outline:none}',
 		'.modal-card input:focus{border-color:#5865f2}',
+		'.modal-card .vol{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;opacity:.8}',
+		'.modal-card .vol output{color:#eee;font-variant-numeric:tabular-nums}',
+		'.modal-card input[type=range]{margin-top:0;padding:0;border:0;background:transparent;accent-color:#5865f2;height:24px;cursor:pointer}',
 		'.modal-actions{display:flex;align-items:center;gap:6px;margin-top:12px}',
 		'.modal-actions .spacer{flex:1}',
 		'.modal-actions button{padding:6px 10px;border-radius:8px;border:0;cursor:pointer;font:inherit;font-size:12px;background:rgba(255,255,255,.1);color:#eee}',
@@ -151,7 +154,7 @@ const SNIPPET = String.raw`(() => {
 		'<style>' + STYLE + '</style>' +
 		'<div class="wrap">' +
 		'<div class="panel" hidden>' +
-		'<div class="head"><span class="title">Саундборд</span><span class="ver">v6</span><span class="spacer"></span>' +
+		'<div class="head"><span class="title">Саундборд</span><span class="ver">v7</span><span class="spacer"></span>' +
 		'<button class="icon edit" title="Редактировать звуки">✎</button>' +
 		'<button class="icon up" title="Добавить звук">＋</button>' +
 		'<button class="icon refresh" title="Обновить">↻</button>' +
@@ -166,8 +169,11 @@ const SNIPPET = String.raw`(() => {
 		'<label>Название<input class="m-name" maxlength="60" placeholder="Как называется звук"></label>' +
 		'<label>Смайлик<div class="emoji-row"><input class="m-emoji" maxlength="16" placeholder="🔊"><button class="m-emoji-pick" type="button" title="Выбрать смайлик">🙂</button></div></label>' +
 		'<div class="emoji-pop" hidden></div>' +
+		'<div class="vol"><span>Громкость</span><output class="m-vol-out">100%</output></div>' +
+		'<input class="m-vol" type="range" min="50" max="150" step="5" value="100">' +
 		'<div class="modal-actions">' +
 		'<button class="m-delete" type="button">Удалить</button>' +
+		'<button class="m-preview" type="button">▶ Прослушать</button>' +
 		'<span class="spacer"></span>' +
 		'<button class="m-cancel" type="button">Отмена</button>' +
 		'<button class="m-save" type="button">Сохранить</button>' +
@@ -192,6 +198,9 @@ const SNIPPET = String.raw`(() => {
 		mEmoji: root.querySelector('.m-emoji'),
 		mEmojiPick: root.querySelector('.m-emoji-pick'),
 		emojiPop: root.querySelector('.emoji-pop'),
+		mVol: root.querySelector('.m-vol'),
+		mVolOut: root.querySelector('.m-vol-out'),
+		mPreview: root.querySelector('.m-preview'),
 		mDelete: root.querySelector('.m-delete'),
 		mCancel: root.querySelector('.m-cancel'),
 		mSave: root.querySelector('.m-save'),
@@ -321,12 +330,54 @@ const SNIPPET = String.raw`(() => {
 	}
 	buildEmojiPop();
 
+	function volumeValue() {
+		var value = Number(els.mVol.value);
+		return isFinite(value) ? value : 100;
+	}
+
+	function renderVolume() {
+		els.mVolOut.textContent = volumeValue() + '%';
+	}
+
+	var previewAudio = null;
+
+	function stopPreview() {
+		if (previewAudio) {
+			previewAudio.pause();
+			previewAudio.src = '';
+			previewAudio = null;
+		}
+		els.mPreview.textContent = '▶ Прослушать';
+	}
+
+	function previewSound() {
+		var sound = state.editingSound;
+		if (!sound) return;
+		stopPreview();
+		els.mPreview.disabled = true;
+		els.mPreview.textContent = 'Загружаю…';
+		var audio = new Audio(BASE + '/api/preview?id=' + encodeURIComponent(sound.id) + '&volume=' + volumeValue());
+		previewAudio = audio;
+		audio.addEventListener('ended', stopPreview, { once: true });
+		audio.play().then(function () {
+			els.mPreview.textContent = '■ Остановить';
+		}).catch(function () {
+			stopPreview();
+			setStatus('Не удалось прослушать звук', 'err');
+		}).then(function () {
+			els.mPreview.disabled = false;
+		});
+	}
+
 	function openEditor(sound) {
 		state.editingSound = sound;
 		state.deleteArmed = false;
+		stopPreview();
 		els.modalTitle.textContent = sound.group === 'builtin' ? 'Встроенный звук' : 'Свой звук';
 		els.mName.value = sound.name || '';
 		els.mEmoji.value = sound.emoji || '';
+		els.mVol.value = String(sound.volume || 100);
+		renderVolume();
 		els.mDelete.hidden = false;
 		els.mDelete.textContent = 'Удалить';
 		els.mDelete.classList.remove('armed');
@@ -340,6 +391,7 @@ const SNIPPET = String.raw`(() => {
 	}
 
 	function closeEditor() {
+		stopPreview();
 		els.modal.hidden = true;
 		state.editingSound = null;
 		state.deleteArmed = false;
@@ -364,7 +416,7 @@ const SNIPPET = String.raw`(() => {
 		api('/api/sounds/update', {
 			method: 'POST',
 			auth: true,
-			body: { id: sound.id, name: name, emoji: emoji },
+			body: { id: sound.id, name: name, emoji: emoji, volume: volumeValue() },
 		}).then(function (data) {
 			applySounds(data.sounds);
 			closeEditor();
@@ -740,11 +792,16 @@ const SNIPPET = String.raw`(() => {
 	els.edit.addEventListener('click', function () {
 		state.editing = !state.editing;
 		renderSounds();
-		setStatus(state.editing ? 'Клик по звуку — изменить название или удалить' : '');
+		setStatus(state.editing ? 'Клик по звуку — изменить название, громкость или удалить' : '');
 	});
 	els.mCancel.addEventListener('click', closeEditor);
 	els.mSave.addEventListener('click', saveEditor);
 	els.mDelete.addEventListener('click', deleteEditor);
+	els.mPreview.addEventListener('click', function () {
+		if (previewAudio) stopPreview(); else previewSound();
+	});
+	els.mVol.addEventListener('input', renderVolume);
+	els.mVol.addEventListener('change', stopPreview);
 	els.modal.addEventListener('click', function (event) {
 		if (event.target === els.modal) closeEditor();
 	});

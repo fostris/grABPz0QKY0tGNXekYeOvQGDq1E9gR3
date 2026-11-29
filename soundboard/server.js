@@ -38,10 +38,16 @@ const MAX_UPLOAD_BYTES = Math.round(Number(process.env.MAX_UPLOAD_MB || 25) * 10
 const FRAME_SAMPLES = 960; // 20 ms at 48 kHz
 const FRAME_MS = (FRAME_SAMPLES / 48000) * 1000;
 const LEAD_MS = 60; // pre-buffer so the source never runs dry between frames
-const CACHE_VERSION = 'a4';
+const CACHE_VERSION = 'a5';
 const TARGET_RMS_DB = Number(process.env.TARGET_RMS_DB || -20);
 const TARGET_PEAK_DB = -1.5;
 const MAX_GAIN_DB = 30;
+
+// Per-sound volume, in percent of the normalised level. 100% keeps the
+// automatic loudness matching; the slider in the editor changes it.
+const MIN_VOLUME = 50;
+const MAX_VOLUME = 150;
+const DEFAULT_VOLUME = 100;
 
 const AUDIO_EXT = new Set([
   '.mp3', '.ogg', '.oga', '.opus', '.wav', '.flac', '.m4a', '.aac', '.webm',
@@ -57,6 +63,32 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
 };
+
+// The converted sounds are raw s16le 48 kHz mono; a 44-byte WAV header lets
+// the browser play them back for the editor preview.
+function wavHeader(dataSize) {
+  const channels = 1;
+  const sampleRate = 48000;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const header = Buffer.alloc(44);
+
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(channels * (bitsPerSample / 8), 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+
+  return header;
+}
 
 const log = (...args) => console.log(new Date().toISOString(), ...args);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -447,6 +479,14 @@ function humanize(id) {
   return base ? base[0].toUpperCase() + base.slice(1) : id;
 }
 
+// Volume is stored in meta.json as an integer percentage. Anything missing or
+// unreadable falls back to the automatic level.
+function clampVolume(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_VOLUME;
+  return Math.round(Math.min(MAX_VOLUME, Math.max(MIN_VOLUME, n)));
+}
+
 async function loadSounds(force = false) {
   if (!force && Date.now() - soundCache.at < 3000) return soundCache;
 
@@ -465,6 +505,7 @@ async function loadSounds(force = false) {
       name: info.name || humanize(id),
       emoji: info.emoji || '🔊',
       group: info.group || folder,
+      volume: clampVolume(info.volume),
       file: file.full,
       mtimeMs: 0,
       size: 0,
@@ -509,7 +550,7 @@ function broadcastSse(event, data) {
 
 function soundsSignatureOf(list) {
   return list
-    .map((sound) => `${sound.id}:${sound.size}:${Math.round(sound.mtimeMs)}:${sound.name}:${sound.emoji}`)
+    .map((sound) => `${sound.id}:${sound.size}:${Math.round(sound.mtimeMs)}:${sound.name}:${sound.emoji}:${sound.volume}`)
     .join('|');
 }
 
@@ -545,7 +586,7 @@ const conversions = new Map();
 function cacheKey(sound) {
   return crypto
     .createHash('sha1')
-    .update(`${CACHE_VERSION}|${TARGET_RMS_DB}|${sound.id}|${sound.size}|${Math.round(sound.mtimeMs)}`)
+    .update(`${CACHE_VERSION}|${TARGET_RMS_DB}|${sound.id}|${sound.size}|${Math.round(sound.mtimeMs)}|${sound.volume}`)
     .digest('hex');
 }
 
@@ -593,17 +634,23 @@ async function toPcm(sound) {
     const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
 
     // Loudness, not peak: a sustained horn and a short bell should sit at a
-    // similar perceived level. Aim for -16 dBFS RMS and never exceed
+    // similar perceived level. Aim for -20 dBFS RMS and never exceed
     // -1.5 dBFS peak, so meme sounds are audible without being painful.
     const levels = await measureLevels(sound.file);
-    const gain = levels
+    const normaliseGain = levels
       ? Math.max(0, Math.min(
         MAX_GAIN_DB,
         TARGET_RMS_DB - levels.mean,
         TARGET_PEAK_DB - levels.peak,
       ))
       : 0;
-    const filters = ['-af', `volume=${gain.toFixed(2)}dB`];
+    // The slider is relative to that matched level. A boost can push peaks
+    // above the ceiling, so a look-ahead limiter catches them; a cut just
+    // attenuates.
+    const volumeGain = 20 * Math.log10(sound.volume / 100);
+    const gain = normaliseGain + volumeGain;
+    const chain = `volume=${gain.toFixed(2)}dB${volumeGain > 0 ? ',alimiter=limit=0.8414:level=0' : ''}`;
+    const filters = ['-af', chain];
 
     await new Promise((resolve, reject) => {
       const ff = spawn('ffmpeg', [
@@ -630,7 +677,7 @@ async function toPcm(sound) {
       });
     });
     await fsp.rename(tmp, out);
-    log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, gain ${gain >= 0 ? '+' : ''}${gain.toFixed(1)} dB)`);
+    log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, volume ${sound.volume}%, gain ${gain >= 0 ? '+' : ''}${gain.toFixed(1)} dB)`);
     return out;
   })();
 
@@ -659,7 +706,7 @@ async function soundPayload(sound) {
   } catch {
     cached = false;
   }
-  return { id: sound.id, name: sound.name, emoji: sound.emoji, group: sound.group, cached };
+  return { id: sound.id, name: sound.name, emoji: sound.emoji, group: sound.group, volume: sound.volume, cached };
 }
 
 // ---------------------------------------------------------------- Uploads
@@ -800,6 +847,13 @@ async function updateSoundMeta(req, token) {
   const emoji = typeof body.emoji === 'string' ? body.emoji.trim().slice(0, 16) : '';
   if (!name && !emoji) throw new HttpError(400, 'Укажите название или эмодзи');
 
+  let volume = null;
+  if (body.volume !== undefined && body.volume !== null && body.volume !== '') {
+    const value = Number(body.volume);
+    if (!Number.isFinite(value)) throw new HttpError(400, 'Некорректная громкость');
+    volume = clampVolume(value);
+  }
+
   const user = await requireUser(token);
   await requireServerMember(user._id);
 
@@ -813,10 +867,11 @@ async function updateSoundMeta(req, token) {
     ...current,
     name: name || sound.name,
     emoji: emoji || sound.emoji,
+    volume: volume === null ? sound.volume : volume,
   };
   await writeMeta(meta);
   await refreshSounds({ force: true });
-  log(`edited ${id} by ${user.username}`);
+  log(`edited ${id} by ${user.username}${volume === null ? '' : ` (volume ${volume}%)`}`);
 
   const { byId: fresh } = await loadSounds(true);
   const updated = fresh.get(id);
@@ -1282,6 +1337,32 @@ async function handle(req, res) {
     const token = sessionToken(req, null);
     const me = await requireUser(token);
     sendJson(res, 200, { channelId: await currentVoiceChannel(me._id) });
+    return;
+  }
+
+  if (route === '/api/preview' && req.method === 'GET') {
+    const id = url.searchParams.get('id') || '';
+    const { byId } = await loadSounds();
+    const base = byId.get(id);
+    if (!base) throw new HttpError(404, 'Звук не найден');
+
+    // The editor previews the pending volume before saving it, so the value
+    // comes from the query string; the converted PCM is cached per volume.
+    const requested = url.searchParams.get('volume');
+    const sound = requested === null ? base : { ...base, volume: clampVolume(requested) };
+
+    const pcm = await toPcm(sound);
+    const stat = await fsp.stat(pcm);
+    res.writeHead(200, {
+      'Content-Type': 'audio/wav',
+      'Content-Length': 44 + stat.size,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.write(wavHeader(stat.size));
+    const stream = fs.createReadStream(pcm);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
     return;
   }
 

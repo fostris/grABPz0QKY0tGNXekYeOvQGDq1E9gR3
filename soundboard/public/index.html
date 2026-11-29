@@ -60,8 +60,13 @@
       <div class="modal-title" id="modalTitle">Звук</div>
       <label>Название<input id="mName" maxlength="60" placeholder="Как называется звук"></label>
       <label>Смайлик<input id="mEmoji" maxlength="8" placeholder="🔊"></label>
+      <label class="volume">
+        <span class="volume-head">Громкость <output id="mVolumeOut">100%</output></span>
+        <input id="mVolume" type="range" min="50" max="150" step="5" value="100">
+      </label>
       <div class="modal-actions">
         <button id="mDelete" class="danger" type="button">Удалить</button>
+        <button id="mPreview" type="button">▶ Прослушать</button>
         <span class="spacer"></span>
         <button id="mCancel" type="button">Отмена</button>
         <button id="mSave" class="primary" type="button">Сохранить</button>

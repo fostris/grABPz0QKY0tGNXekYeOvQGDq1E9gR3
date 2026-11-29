@@ -26,6 +26,9 @@ const el = {
   mDelete: $('#mDelete'),
   mCancel: $('#mCancel'),
   mSave: $('#mSave'),
+  mVolume: $('#mVolume'),
+  mVolumeOut: $('#mVolumeOut'),
+  mPreview: $('#mPreview'),
 };
 
 function getToken() {
@@ -90,6 +93,47 @@ function toast(message, kind = '') {
   toastTimer = setTimeout(() => {
     el.toast.className = 'toast';
   }, 2600);
+}
+
+function volumeValue() {
+  const value = Number(el.mVolume.value);
+  return Number.isFinite(value) ? value : 100;
+}
+
+function renderVolume() {
+  el.mVolumeOut.textContent = `${volumeValue()}%`;
+}
+
+let previewAudio = null;
+
+function stopPreview() {
+  if (previewAudio) {
+    previewAudio.pause();
+    previewAudio.src = '';
+    previewAudio = null;
+  }
+  el.mPreview.textContent = '▶ Прослушать';
+}
+
+async function previewSound() {
+  const sound = state.editingSound;
+  if (!sound) return;
+
+  stopPreview();
+  el.mPreview.disabled = true;
+  el.mPreview.textContent = 'Загружаю…';
+  try {
+    const audio = new Audio(`${BASE}/api/preview?id=${encodeURIComponent(sound.id)}&volume=${volumeValue()}`);
+    previewAudio = audio;
+    audio.addEventListener('ended', stopPreview, { once: true });
+    await audio.play();
+    el.mPreview.textContent = '■ Остановить';
+  } catch {
+    stopPreview();
+    toast('Не удалось прослушать звук', 'err');
+  } finally {
+    el.mPreview.disabled = false;
+  }
 }
 
 function showLogin() {
@@ -418,10 +462,13 @@ function openEditor(sound) {
     clearTimeout(state.deleteTimer);
     state.deleteTimer = null;
   }
+  stopPreview();
 
   el.modalTitle.textContent = sound.group === 'builtin' ? 'Встроенный звук' : 'Свой звук';
   el.mName.value = sound.name || '';
   el.mEmoji.value = sound.emoji || '';
+  el.mVolume.value = String(sound.volume || 100);
+  renderVolume();
   el.mDelete.hidden = false;
   el.mDelete.textContent = 'Удалить';
   el.mDelete.classList.remove('armed');
@@ -435,6 +482,7 @@ function openEditor(sound) {
 }
 
 function closeEditor() {
+  stopPreview();
   el.modal.hidden = true;
   state.editingSound = null;
   state.deleteArmed = false;
@@ -462,7 +510,7 @@ async function saveEditor() {
     const data = await api('/api/sounds/update', {
       method: 'POST',
       auth: true,
-      body: { id: sound.id, name, emoji },
+      body: { id: sound.id, name, emoji, volume: volumeValue() },
     });
     applySounds(data.sounds);
     closeEditor();
@@ -586,7 +634,7 @@ el.reload.addEventListener('click', () => {
 el.edit.addEventListener('click', () => {
   state.editing = !state.editing;
   renderSounds();
-  if (state.editing) toast('Кликните по звуку, чтобы изменить название, смайлик или удалить его');
+  if (state.editing) toast('Кликните по звуку, чтобы изменить название, смайлик, громкость или удалить его');
 });
 
 el.mCancel.addEventListener('click', closeEditor);
@@ -595,6 +643,12 @@ el.mSave.addEventListener('click', () => {
 });
 el.mDelete.addEventListener('click', () => {
   deleteEditor();
+});
+el.mVolume.addEventListener('input', renderVolume);
+el.mVolume.addEventListener('change', stopPreview);
+el.mPreview.addEventListener('click', () => {
+  if (previewAudio) stopPreview();
+  else previewSound();
 });
 el.modal.addEventListener('click', (event) => {
   if (event.target === el.modal) closeEditor();
