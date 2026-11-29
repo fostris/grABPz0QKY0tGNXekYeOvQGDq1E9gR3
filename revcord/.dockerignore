@@ -1,0 +1,4 @@
+# Never send secrets or the bridge database into the Docker build context.
+revcord.env
+.env
+*.sqlite

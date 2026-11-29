@@ -1,0 +1,109 @@
+# macOS / Colima variant: certificates are copied into ./certs and mounted at /certs.
+
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$HOSTNAME}, https://www.mystoat53382472.duckdns.org {
+	# The certificate was issued by certbot on the old host and copied over
+	# unchanged, so no new ACME order is needed (and no rate limit is consumed).
+	tls /certs/live/mystoat53382472.duckdns.org/fullchain.pem /certs/live/mystoat53382472.duckdns.org/privkey.pem
+
+	# certbot writes its HTTP-01 challenge files here (renew-cert.sh mounts
+	# ./acme at the same path inside the certbot container).
+	route /.well-known/acme-challenge/* {
+		file_server {
+			root /srv/acme
+		}
+	}
+
+	route /.well-known/stoat {
+		uri strip_prefix /.well-known/stoat
+		header {
+			Access-Control-Allow-Origin *
+		}
+		file_server {
+			root /stoat.json
+		}
+	}
+
+	route /api* {
+		uri strip_prefix /api
+		reverse_proxy http://api:14702 {
+			header_down Location "^/" "/api/"
+		}
+	}
+
+	route /ws {
+		uri strip_prefix /ws
+		reverse_proxy http://events:14703 {
+			header_down Location "^/" "/ws/"
+		}
+	}
+
+	route /autumn* {
+		uri strip_prefix /autumn
+		reverse_proxy http://autumn:14704 {
+			header_down Location "^/" "/autumn/"
+		}
+	}
+
+	route /january* {
+		uri strip_prefix /january
+		reverse_proxy http://january:14705 {
+			header_down Location "^/" "/january/"
+		}
+	}
+
+	route /gifbox* {
+		uri strip_prefix /gifbox
+		reverse_proxy http://gifbox:14706 {
+			header_down Location "^/" "/gifbox/"
+		}
+	}
+
+	route /livekit* {
+		uri strip_prefix /livekit
+		reverse_proxy http://livekit:7880 {
+			header_down Location "^/" "/livekit/"
+		}
+	}
+
+	route /ingress* {
+		uri strip_prefix /ingress
+		reverse_proxy http://voice-ingress:8500 {
+			header_down Location "^/" "/ingress/"
+		}
+	}
+
+	# Server-side soundboard. The service serves everything under /soundboard
+	# itself, so the prefix is passed through unchanged.
+	route /soundboard* {
+		reverse_proxy http://soundboard:8099
+	}
+
+	# Unicode emoji are <img> requests to https://static.stoat.chat/emoji/...
+	# (the address is hardcoded in the web client). That CDN is unreliable from
+	# this network: TLS completes, then the response headers never arrive and
+	# the browser gives up after ~19s. The web container is patched to emit a
+	# relative /emoji/ path instead, so those requests land here and go to the
+	# caching proxy in front of the CDN (see emoji-cache/nginx.conf).
+	route /emoji/* {
+		reverse_proxy http://emoji-cache:8080
+	}
+
+	route /stoat-assets* {
+		uri strip_prefix /stoat-assets/
+		header {
+			Cache-Control no-cache
+		}
+
+		file_server {
+			root /srv/assets
+		}
+	}
+
+	reverse_proxy http://web:5000
+}

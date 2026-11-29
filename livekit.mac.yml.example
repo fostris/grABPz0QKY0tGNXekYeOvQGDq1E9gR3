@@ -1,0 +1,27 @@
+# macOS/Colima variant. Copy to livekit.mac.yml and fill in the real values.
+# Never commit the real key/secret.
+
+rtc:
+  use_external_ip: true
+  port_range_start: 51000
+  port_range_end: 51020
+  tcp_port: 7881
+
+redis:
+  address: redis:6379
+
+turn:
+  enabled: true
+  domain: stoat.example.com
+  tls_port: 5349
+  udp_port: 3478
+  cert_file: /certs/live/stoat.example.com/fullchain.pem
+  key_file: /certs/live/stoat.example.com/privkey.pem
+
+keys:
+  your-api-key: your-api-secret
+
+webhook:
+  api_key: your-api-key
+  urls:
+    - "http://voice-ingress:8500/worldwide"

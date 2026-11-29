@@ -1,0 +1,359 @@
+name: stoat
+
+# macOS / Colima variant of the stack.
+#
+# Differences from the Windows/WSL version:
+#  - database state lives in named volumes: inside the Colima VM, bind mounts
+#    cannot be chowned to the container UIDs (mongodb = 999, and so on);
+#  - TLS certificates and the ACME webroot are plain files in this folder
+#    (./certs and ./acme) instead of /etc/letsencrypt on the host;
+#  - the LiveKit media range is 21 ports (51000-51020): every published UDP
+#    port becomes a forward in Colima's user-mode network, 101 of them is
+#    needless work for a small server.
+
+services:
+  database:
+    image: docker.io/mongo:8
+    restart: always
+    volumes:
+      - db:/data/db
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: valkey/valkey:9-alpine
+    restart: always
+
+  rabbit:
+    image: docker.io/rabbitmq:4
+    restart: always
+    environment:
+      RABBITMQ_DEFAULT_USER: rabbituser
+      RABBITMQ_DEFAULT_PASS: rabbitpass
+    volumes:
+      - rabbit:/var/lib/rabbitmq
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 10s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  minio:
+    image: docker.io/pgsty/silo
+    command: server /data
+    volumes:
+      - minio:/data
+    environment:
+      MINIO_ROOT_USER: minioautumn
+      MINIO_ROOT_PASSWORD: minioautumn
+      MINIO_DOMAIN: minio
+    networks:
+      default:
+        aliases:
+          - revolt-uploads.minio
+          - attachments.minio
+          - avatars.minio
+          - backgrounds.minio
+          - icons.minio
+          - banners.minio
+          - emojis.minio
+    restart: always
+
+  caddy:
+    image: docker.io/caddy
+    restart: always
+    env_file: .env.web
+    environment:
+      - GODEBUG=http2client=0
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - ./certs:/certs:ro
+      - ./acme:/srv/acme:ro
+      - ./data/caddy-data:/data
+      - ./data/caddy-config:/config
+      - ./stoat.json:/stoat.json
+      - ./assets:/srv/assets
+    networks:
+      default:
+        aliases:
+          - "${STOAT_DOMAIN:-caddy}"
+
+  api:
+    image: ghcr.io/stoatchat/api:v0.16.5
+    env_file: secrets.env
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      rabbit:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ./Revolt.toml
+        target: /Revolt.toml
+    restart: always
+
+  events:
+    image: ghcr.io/stoatchat/events:v0.16.5
+    env_file: secrets.env
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    volumes:
+      - type: bind
+        source: ./Revolt.toml
+        target: /Revolt.toml
+    restart: always
+
+  autumn:
+    image: ghcr.io/stoatchat/file-server:v0.16.5
+    env_file: secrets.env
+    depends_on:
+      database:
+        condition: service_healthy
+      createbuckets:
+        condition: service_started
+    volumes:
+      - type: bind
+        source: ./Revolt.toml
+        target: /Revolt.toml
+    restart: always
+
+  january:
+    image: ghcr.io/stoatchat/proxy:v0.16.5
+    env_file: secrets.env
+    volumes:
+      - type: bind
+        source: ./Revolt.toml
+        target: /Revolt.toml
+    restart: always
+
+  gifbox:
+    image: ghcr.io/stoatchat/gifbox:v0.16.5
+    env_file: secrets.env
+    volumes:
+      - type: bind
+        source: ./Revolt.toml
+        target: /Revolt.toml
+    restart: always
+
+  crond:
+    image: ghcr.io/stoatchat/crond:v0.16.5
+    env_file: secrets.env
+    depends_on:
+      database:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    volumes:
+      - type: bind
+        source: ./Revolt.toml
+        target: /Revolt.toml
+    restart: always
+
+  pushd:
+    image: ghcr.io/stoatchat/pushd:v0.16.5
+    env_file: secrets.env
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      rabbit:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ./Revolt.toml
+        target: /Revolt.toml
+    restart: always
+
+  voice-ingress:
+    image: ghcr.io/stoatchat/voice-ingress:v0.16.5
+    env_file: secrets.env
+    restart: always
+    depends_on:
+      database:
+        condition: service_healthy
+      rabbit:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ./Revolt.toml
+        target: /Revolt.toml
+
+  livekit:
+    image: ghcr.io/stoatchat/livekit-server:v1.9.14
+    depends_on:
+      redis:
+        condition: service_started
+    command: --config /etc/livekit.yml
+    ports:
+      - "7881:7881"
+      - "5349:5349"
+      - "3478:3478/udp"
+      - "51000-51020:51000-51020/udp"
+    restart: always
+    volumes:
+      - type: bind
+        source: ./livekit.yml
+        target: /etc/livekit.yml
+      - ./certs:/certs:ro
+
+  createbuckets:
+    image: docker.io/pgsty/mc
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      while ! /usr/bin/mc ready minio; do
+        /usr/bin/mc alias set minio http://minio:9000 minioautumn minioautumn;
+        echo 'Waiting minio...' && sleep 1;
+      done;
+      /usr/bin/mc mb --ignore-existing minio/revolt-uploads;
+      exit 0;
+      "
+
+  web:
+    image: ghcr.io/stoatchat/for-web:7e46da7
+    restart: always
+    env_file: .env.web
+    environment:
+      # The in-client soundboard patch hides this user from the call's
+      # participant preview, where the client lists LiveKit participants
+      # directly instead of the server's voice states.
+      SOUNDBOARD_BOT_USER_ID: 01M8HHWR1FNAY1REAYEHNFRXK6
+    # The web build hardcodes https://static.stoat.chat/emoji/<pack>/<code>.svg
+    # for unicode emoji, and that CDN is unreliable from this network: the
+    # handshake completes, then the response headers never arrive and the
+    # browser gives up after ~19s. web/emoji-patch.js rewrites the address to a
+    # relative /emoji/ path (served by Caddy through the emoji-cache service)
+    # and makes Twemoji the default pack. It runs on every start, right after
+    # the image's own inject.js, so an image update cannot undo it.
+    volumes:
+      - type: bind
+        source: ./web/emoji-patch.js
+        target: /opt/emoji-patch.js
+        read_only: true
+      - type: bind
+        source: ./web/status-patch.js
+        target: /opt/status-patch.js
+        read_only: true
+      - type: bind
+        source: ./web/soundboard-patch.js
+        target: /opt/soundboard-patch.js
+        read_only: true
+    command:
+      - /bin/sh
+      - -c
+      - |
+        node inject.js
+        node /opt/emoji-patch.js
+        node /opt/status-patch.js
+        node /opt/soundboard-patch.js
+        exec ./node_modules/.bin/sirv dist_injected --port 5000 --cors --single --host
+
+  # Caching proxy for unicode emoji. The web build is patched to load them from
+  # /emoji/... on our own domain; this service fetches each SVG from
+  # static.stoat.chat once (that CDN stalls for tens of seconds from here, see
+  # emoji-cache/nginx.conf) and then serves it from the emoji volume.
+  emoji-cache:
+    image: docker.io/nginx:alpine
+    restart: always
+    volumes:
+      - type: bind
+        source: ./emoji-cache/nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+      - emoji:/cache
+    # every chat message with emoji is a few more log lines; keep the history bounded
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+
+  # Server-side soundboard: publishes audio to LiveKit without joining the
+  # voice channel through the API (so the bot stays invisible). The page at
+  # https://<domain>/soundboard lets any member of a server with the bot play a
+  # sound, but only into the channel they are currently sitting in. Credentials
+  # (bot token) live in soundboard.env, never in this file.
+  #
+  # Built-in sounds are in ./soundboard/sounds; custom files can be dropped into
+  # ./soundboard/sounds/custom or uploaded from the page. Converted 48 kHz PCM
+  # is cached in a named volume.
+  soundboard:
+    build:
+      context: ./soundboard
+    restart: always
+    env_file: soundboard.env
+    environment:
+      API_URL: http://api:14702
+      LIVEKIT_URL: ws://livekit:7880
+      REDIS_URL: redis://redis:6379
+      SOUNDS_DIR: /sounds
+      CACHE_DIR: /cache
+    volumes:
+      - type: bind
+        source: ./soundboard/sounds
+        target: /sounds
+      # The service reads the same LiveKit key/secret the server uses, instead
+      # of keeping a second copy.
+      - type: bind
+        source: ./livekit.yml
+        target: /etc/livekit.yml
+        read_only: true
+      - soundboard_cache:/cache
+    depends_on:
+      - api
+      - livekit
+      - redis
+
+  # Discord <-> Stoat bridge (https://github.com/mayudev/revcord).
+  #
+  # It talks to Discord and to our own API through Caddy, so no ports are
+  # published. API_URL uses the public domain: inside the compose network
+  # STOAT_DOMAIN resolves to the caddy container (see `aliases` above), so
+  # traffic stays local and does not depend on the router's hairpin NAT.
+  #
+  # Channel pairs are stored in ./data/revcord/revcord.sqlite. The "bridge"
+  # profile keeps an unconfigured bridge out of `docker compose up`; start it
+  # with ./revcord-up.sh (or `docker compose --profile bridge up -d revcord`).
+  revcord:
+    profiles: ["bridge"]
+    build:
+      context: ./revcord
+    restart: unless-stopped
+    env_file:
+      - path: revcord.env
+        required: false
+    environment:
+      DB_PATH: /app/data/revcord.sqlite
+    volumes:
+      - type: bind
+        source: ./data/revcord
+        target: /app/data
+    depends_on:
+      - caddy
+
+volumes:
+  db:
+    name: stoat_db
+  minio:
+    name: stoat_minio
+  rabbit:
+    name: stoat_rabbit
+  emoji:
+    name: stoat_emoji
+  soundboard_cache:
+    name: stoat_soundboard_cache

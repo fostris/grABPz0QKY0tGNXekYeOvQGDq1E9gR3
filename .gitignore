@@ -1,0 +1,34 @@
+# Secrets and runtime configuration
+.env
+*.env
+!*.env.example
+livekit.yml
+livekit.mac.yml
+secrets.env
+soundboard.env
+certs/
+acme/
+
+# Keys and certificates
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Backups contain database dumps, service configs and private keys
+backup/
+*.tgz
+*.tar.gz
+
+# Local scratch files and logs
+tmp-*.sh
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

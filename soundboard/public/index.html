@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101014">
+  <title>Саундборд — Stoat</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%94%8A%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/soundboard/style.css">
+</head>
+<body>
+  <main class="app">
+    <header class="top">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">🔊</div>
+        <div>
+          <h1>Саундборд</h1>
+          <p id="subtitle">Звуки играют для всех в голосовом канале</p>
+        </div>
+      </div>
+      <div class="state" id="state" title="Состояние бота">
+        <span class="dot" id="botDot"></span>
+        <span id="botState">Проверяю…</span>
+      </div>
+    </header>
+
+    <section class="controls" id="controls" hidden>
+      <label for="channel">Голосовой канал</label>
+      <div class="select-wrap">
+        <select id="channel"></select>
+      </div>
+      <button class="icon-btn" id="reload" title="Обновить список звуков и каналов" aria-label="Обновить">↻</button>
+      <button class="icon-btn" id="edit" title="Редактировать звуки" aria-label="Редактировать звуки">✎</button>
+      <button class="icon-btn" id="upload" title="Добавить звук" aria-label="Добавить звук">＋</button>
+      <input type="file" id="file" accept="audio/*,.ogg,.oga,.mp3,.wav,.flac,.m4a,.opus,.aac,.webm" hidden>
+    </section>
+
+    <section class="voice-note" id="voiceNote" hidden></section>
+
+    <section id="sounds" class="groups" aria-live="polite"></section>
+
+    <section class="login" id="login" hidden>
+      <div class="login-card">
+        <div class="login-emoji">🔐</div>
+        <h2>Нужно войти в Stoat</h2>
+        <p>Откройте <a href="/">Stoat</a> в этом же браузере и войдите, затем вернитесь на эту страницу.</p>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <a href="/">← Вернуться в Stoat</a>
+      <span id="hint"></span>
+    </footer>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <div class="modal" id="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-title" id="modalTitle">Звук</div>
+      <label>Название<input id="mName" maxlength="60" placeholder="Как называется звук"></label>
+      <label>Смайлик<input id="mEmoji" maxlength="8" placeholder="🔊"></label>
+      <div class="modal-actions">
+        <button id="mDelete" class="danger" type="button">Удалить</button>
+        <span class="spacer"></span>
+        <button id="mCancel" type="button">Отмена</button>
+        <button id="mSave" class="primary" type="button">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/soundboard/app.js" type="module"></script>
+</body>
+</html>

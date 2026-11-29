@@ -1,0 +1,1408 @@
+import http from 'node:http';
+import net from 'node:net';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  Room,
+  RoomEvent,
+  AudioSource,
+  LocalAudioTrack,
+  AudioFrame,
+  TrackSource,
+} from '@livekit/rtc-node';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const PORT = Number(process.env.PORT || 8099);
+const BASE = '/soundboard';
+const API_URL = (process.env.API_URL || 'http://api:14702').replace(/\/+$/, '');
+const LIVEKIT_URL = process.env.LIVEKIT_URL || 'ws://livekit:7880';
+const REDIS_URL = process.env.REDIS_URL || 'redis://redis:6379';
+const BOT_TOKEN = process.env.BOT_TOKEN || '';
+const BOT_USER_ID = process.env.BOT_USER_ID || '';
+const SERVER_IDS = (process.env.SERVER_IDS || process.env.SERVER_ID || '')
+  .split(',')
+  .map((id) => id.trim())
+  .filter(Boolean);
+const SOUNDS_DIR = process.env.SOUNDS_DIR || '/sounds';
+const CACHE_DIR = process.env.CACHE_DIR || '/cache';
+const IDLE_MS = Number(process.env.IDLE_SECONDS || 60) * 1000;
+const MAX_SECONDS = Number(process.env.MAX_SOUND_SECONDS || 15);
+const MIN_INTERVAL_MS = Number(process.env.MIN_INTERVAL_MS || 1500);
+const MAX_QUEUED = Number(process.env.MAX_QUEUED || 8);
+const MAX_UPLOAD_BYTES = Math.round(Number(process.env.MAX_UPLOAD_MB || 25) * 1024 * 1024);
+const FRAME_SAMPLES = 960; // 20 ms at 48 kHz
+const FRAME_MS = (FRAME_SAMPLES / 48000) * 1000;
+const LEAD_MS = 60; // pre-buffer so the source never runs dry between frames
+const CACHE_VERSION = 'a4';
+const TARGET_RMS_DB = Number(process.env.TARGET_RMS_DB || -20);
+const TARGET_PEAK_DB = -1.5;
+const MAX_GAIN_DB = 30;
+
+const AUDIO_EXT = new Set([
+  '.mp3', '.ogg', '.oga', '.opus', '.wav', '.flac', '.m4a', '.aac', '.webm',
+]);
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json',
+};
+
+const log = (...args) => console.log(new Date().toISOString(), ...args);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ------------------------------------------------------------- LiveKit auth
+
+// The bot does not go through POST /channels/:id/join_call any more: that
+// creates a voice state, a "call started" message and a participant entry, so
+// everyone sees the bot sitting in the channel. Instead the service signs its
+// own LiveKit token and publishes straight into the channel's room. Stoat never
+// learns about the participant, while the client still subscribes to its audio.
+// The key/secret are the ones livekit.yml already uses (mounted read-only).
+function readLiveKitKeys() {
+  const file = process.env.LIVEKIT_CONFIG || '/etc/livekit.yml';
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    const block = /(^|\n)keys:[ \t]*\n((?:[ \t]+[^\n]*\n?)+)/.exec(raw);
+    if (!block) return {};
+    for (const line of block[2].split('\n')) {
+      const match = /^[ \t]+(["']?)([^"'#\s]+)\1[ \t]*:[ \t]*(["']?)([^"'#\s]+)\3/.exec(line);
+      if (match) return { key: match[2], secret: match[4] };
+    }
+  } catch (error) {
+    log(`cannot read LiveKit keys from ${file}: ${error.message}`);
+  }
+  return {};
+}
+
+const liveKitConfigKeys = readLiveKitKeys();
+const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || liveKitConfigKeys.key || '';
+const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || liveKitConfigKeys.secret || '';
+
+const base64url = (value) => Buffer.from(value).toString('base64url');
+
+function liveKitToken({ room, identity, name }) {
+  if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+    throw new HttpError(500, 'Не настроены ключи LiveKit: смонтируйте livekit.yml или задайте LIVEKIT_API_KEY/LIVEKIT_API_SECRET');
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = base64url(JSON.stringify({
+    iss: LIVEKIT_API_KEY,
+    sub: identity,
+    nbf: now - 10,
+    exp: now + 600,
+    name,
+    video: {
+      room,
+      roomJoin: true,
+      canPublish: true,
+      canSubscribe: false,
+      canPublishData: false,
+    },
+  }));
+  const signature = crypto
+    .createHmac('sha256', LIVEKIT_API_SECRET)
+    .update(`${header}.${payload}`)
+    .digest('base64url');
+  return `${header}.${payload}.${signature}`;
+}
+
+// ------------------------------------------------------------------ Redis
+//
+// Voice membership lives in Redis as vc_members:<channel id> sets, written by
+// the API on join_call and cleaned up when the call ends. Reading it here is
+// the cheapest and most accurate way to know whether a user is really sitting
+// in a channel. A tiny RESP client avoids adding a dependency to the image.
+
+const redisTarget = (() => {
+  try {
+    const url = new URL(REDIS_URL);
+    return {
+      host: url.hostname || 'redis',
+      port: Number(url.port || 6379),
+      password: url.password ? decodeURIComponent(url.password) : '',
+    };
+  } catch {
+    return { host: 'redis', port: 6379, password: '' };
+  }
+})();
+
+let redisSocket = null;
+let redisConnectPromise = null;
+let redisBuffer = Buffer.alloc(0);
+const redisPending = [];
+
+function redisReset(error) {
+  if (redisSocket) {
+    const socket = redisSocket;
+    redisSocket = null;
+    socket.removeAllListeners();
+    socket.destroy();
+  }
+  redisBuffer = Buffer.alloc(0);
+  const reason = error || new Error('соединение с Redis закрыто');
+  while (redisPending.length) {
+    const entry = redisPending.shift();
+    clearTimeout(entry.timer);
+    entry.reject(reason);
+  }
+}
+
+function parseResp(buffer, start = 0) {
+  if (start >= buffer.length) return null;
+  const lineEnd = buffer.indexOf('\r\n', start);
+  if (lineEnd === -1) return null;
+  const prefix = String.fromCharCode(buffer[start]);
+  const line = buffer.subarray(start + 1, lineEnd).toString('utf8');
+
+  if (prefix === '+') return { value: line, next: lineEnd + 2 };
+  if (prefix === '-') return { error: line, next: lineEnd + 2 };
+  if (prefix === ':') return { value: Number(line), next: lineEnd + 2 };
+
+  if (prefix === '$') {
+    const length = Number(line);
+    if (length === -1) return { value: null, next: lineEnd + 2 };
+    const from = lineEnd + 2;
+    if (buffer.length < from + length + 2) return null;
+    return { value: buffer.subarray(from, from + length).toString('utf8'), next: from + length + 2 };
+  }
+
+  if (prefix === '*') {
+    const count = Number(line);
+    if (count === -1) return { value: null, next: lineEnd + 2 };
+    const items = [];
+    let at = lineEnd + 2;
+    for (let i = 0; i < count; i += 1) {
+      const item = parseResp(buffer, at);
+      if (!item) return null;
+      if (item.error) return item;
+      items.push(item.value);
+      at = item.next;
+    }
+    return { value: items, next: at };
+  }
+
+  throw new Error(`непонятный ответ Redis: ${JSON.stringify(line.slice(0, 40))}`);
+}
+
+function redisOnData(chunk) {
+  redisBuffer = Buffer.concat([redisBuffer, chunk]);
+  try {
+    for (;;) {
+      const parsed = parseResp(redisBuffer);
+      if (!parsed) return;
+      redisBuffer = redisBuffer.subarray(parsed.next);
+      const entry = redisPending.shift();
+      if (!entry) continue;
+      clearTimeout(entry.timer);
+      if (parsed.error) entry.reject(new Error(`Redis: ${parsed.error}`));
+      else entry.resolve(parsed.value);
+    }
+  } catch (error) {
+    redisReset(error);
+  }
+}
+
+function redisConnect() {
+  if (redisSocket) return Promise.resolve();
+  if (redisConnectPromise) return redisConnectPromise;
+
+  redisConnectPromise = new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: redisTarget.host, port: redisTarget.port });
+    socket.setNoDelay(true);
+
+    const fail = (error) => {
+      socket.destroy();
+      redisConnectPromise = null;
+      reject(new Error(`Redis недоступен: ${error.message}`));
+    };
+
+    const timer = setTimeout(() => fail(new Error('таймаут подключения')), 2000);
+
+    socket.once('connect', () => {
+      clearTimeout(timer);
+      socket.removeListener('error', fail);
+      socket.on('error', (error) => {
+        log(`redis error: ${error.message}`);
+        redisReset(error);
+      });
+      socket.on('close', () => redisReset());
+      socket.on('data', (chunk) => redisOnData(chunk));
+      redisSocket = socket;
+      redisConnectPromise = null;
+      if (redisTarget.password) {
+        redisCommand('AUTH', redisTarget.password).catch(() => {});
+      }
+      resolve();
+    });
+
+    socket.once('error', fail);
+  });
+
+  return redisConnectPromise;
+}
+
+function redisCommand(...args) {
+  return redisConnect().then(() => new Promise((resolve, reject) => {
+    const payload = `*${args.length}\r\n${args.map((arg) => {
+      const value = String(arg);
+      return `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
+    }).join('')}`;
+
+    const entry = { resolve, reject };
+    entry.timer = setTimeout(() => {
+      const index = redisPending.indexOf(entry);
+      if (index !== -1) redisPending.splice(index, 1);
+      redisReset(new Error('таймаут Redis'));
+      reject(new Error('таймаут Redis'));
+    }, 2500);
+
+    redisPending.push(entry);
+    redisSocket.write(payload);
+  }));
+}
+
+async function isUserInVoiceChannel(channelId, userId) {
+  return (await redisCommand('SISMEMBER', `vc_members:${channelId}`, userId)) === 1;
+}
+
+// A user is in at most one room; find it by checking the (few) channel sets.
+async function userVoiceChannel(userId) {
+  const keys = await redisCommand('KEYS', 'vc_members:*');
+  for (const key of Array.isArray(keys) ? keys : []) {
+    if ((await redisCommand('SISMEMBER', key, userId)) === 1) {
+      return String(key).slice('vc_members:'.length);
+    }
+  }
+  return null;
+}
+
+async function requireVoiceChannel(channelId, userId) {
+  let joined = false;
+  try {
+    joined = await isUserInVoiceChannel(channelId, userId);
+  } catch (error) {
+    log(`voice check failed: ${error.message}`);
+    throw new HttpError(503, 'Не удалось проверить голосовой канал, попробуйте ещё раз');
+  }
+  if (!joined) throw new HttpError(403, 'Сначала зайдите в этот голосовой канал');
+}
+
+async function currentVoiceChannel(userId) {
+  try {
+    return await userVoiceChannel(userId);
+  } catch (error) {
+    log(`voice lookup failed: ${error.message}`);
+    throw new HttpError(503, 'Не удалось проверить голосовой канал, попробуйте ещё раз');
+  }
+}
+
+// ---------------------------------------------------------------- Stoat API
+
+async function apiFetchOnce(pathname, { bot = false, token, method = 'GET', body } = {}) {
+  const headers = {};
+  if (bot) {
+    headers['X-Bot-Token'] = BOT_TOKEN;
+  } else if (token) {
+    headers['X-Session-Token'] = token;
+  }
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+  let response;
+  try {
+    response = await fetch(API_URL + pathname, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    throw new HttpError(502, `API недоступен: ${error.message}`);
+  }
+
+  const text = await response.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : undefined;
+  } catch {
+    data = undefined;
+  }
+
+  if (!response.ok) {
+    const type = data?.type || `HTTP ${response.status}`;
+    const error = new HttpError(statusForApiError(type, response.status), apiErrorText(type));
+    error.apiType = type;
+    throw error;
+  }
+
+  return data;
+}
+
+// Stoat rate-limits per route and user (HTTP 429), and the soundboard makes
+// several member/channel lookups per action. Retry GETs a couple of times
+// before surfacing an error, so a short burst never looks like "not a member".
+async function apiFetch(pathname, options = {}) {
+  const attempts = (options.method || 'GET') === 'GET' ? 3 : 1;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await apiFetchOnce(pathname, options);
+    } catch (error) {
+      const transient = error.status === 429 || error.status >= 500;
+      if (attempt + 1 >= attempts || !transient) throw error;
+      await sleep(350 * (attempt + 1));
+    }
+  }
+}
+
+function statusForApiError(type, fallback) {
+  switch (type) {
+    case 'MissingPermission':
+    case 'BotIsPrivate':
+    case 'IsBot':
+      return 403;
+    case 'NotFound':
+      return 404;
+    case 'AlreadyConnected':
+    case 'ReachedMaximumBots':
+      return 409;
+    case 'UnknownNode':
+    case 'LiveKitUnavailable':
+      return 503;
+    default:
+      return fallback >= 400 ? fallback : 502;
+  }
+}
+
+function apiErrorText(type) {
+  switch (type) {
+    case 'MissingPermission':
+      return 'У бота нет прав в этом канале (нужны Connect и Speak)';
+    case 'AlreadyConnected':
+      return 'Бот уже подключён к этому каналу, попробуйте через несколько секунд';
+    case 'UnknownNode':
+    case 'LiveKitUnavailable':
+      return 'Голосовой сервер недоступен';
+    case 'NotFound':
+      return 'Канал или сервер не найден';
+    default:
+      return 'Ошибка Stoat API';
+  }
+}
+
+// ---------------------------------------------------------------- Sounds
+
+let soundCache = { at: 0, list: [], byId: new Map() };
+
+async function walk(dir, prefix = '') {
+  const files = [];
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return files;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await walk(full, rel));
+    } else if (AUDIO_EXT.has(path.extname(entry.name).toLowerCase())) {
+      files.push({ rel, full });
+    }
+  }
+  return files;
+}
+
+async function readMeta() {
+  try {
+    const raw = await fsp.readFile(path.join(SOUNDS_DIR, 'meta.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function humanize(id) {
+  const base = id.split('/').pop().replace(/[-_]+/g, ' ').trim();
+  return base ? base[0].toUpperCase() + base.slice(1) : id;
+}
+
+async function loadSounds(force = false) {
+  if (!force && Date.now() - soundCache.at < 3000) return soundCache;
+
+  const files = await walk(SOUNDS_DIR);
+  const meta = await readMeta();
+  const list = [];
+  const byId = new Map();
+
+  for (const file of files) {
+    const id = file.rel.replace(/\.[^.]+$/, '').split(path.sep).join('/');
+    if (!id) continue;
+    const folder = id.includes('/') ? id.split('/')[0] : 'custom';
+    const info = meta[id] && typeof meta[id] === 'object' ? meta[id] : {};
+    const sound = {
+      id,
+      name: info.name || humanize(id),
+      emoji: info.emoji || '🔊',
+      group: info.group || folder,
+      file: file.full,
+      mtimeMs: 0,
+      size: 0,
+    };
+    try {
+      const stat = await fsp.stat(file.full);
+      sound.mtimeMs = stat.mtimeMs;
+      sound.size = stat.size;
+    } catch {
+      continue;
+    }
+    list.push(sound);
+    byId.set(id, sound);
+  }
+
+  list.sort((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name, 'ru'));
+
+  soundCache = { at: Date.now(), list, byId };
+  return soundCache;
+}
+
+// ------------------------------------------------------- Live updates (SSE)
+//
+// Dropping a file into ./soundboard/sounds on the host (or uploading it from
+// the page) must show up for everyone without a reload. The page keeps an
+// EventSource open; every change of the folder pushes the new list.
+
+const sseClients = new Set();
+let soundsSignature = '';
+
+function broadcastSse(event, data) {
+  if (!sseClients.size) return;
+  const body = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(body);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function soundsSignatureOf(list) {
+  return list
+    .map((sound) => `${sound.id}:${sound.size}:${Math.round(sound.mtimeMs)}:${sound.name}:${sound.emoji}`)
+    .join('|');
+}
+
+async function soundsPayload(force = false) {
+  const { list } = await loadSounds(force);
+  return { list, sounds: await Promise.all(list.map(soundPayload)) };
+}
+
+async function refreshSounds({ force = false } = {}) {
+  const { list, sounds } = await soundsPayload(force);
+  const signature = soundsSignatureOf(list);
+  if (signature === soundsSignature) return sounds;
+  soundsSignature = signature;
+
+  broadcastSse('sounds', { sounds });
+
+  log(`sound list changed: ${sounds.length} sounds`);
+  return sounds;
+}
+
+let soundsRefreshTimer = null;
+
+function scheduleSoundsRefresh() {
+  if (soundsRefreshTimer) clearTimeout(soundsRefreshTimer);
+  soundsRefreshTimer = setTimeout(() => {
+    soundsRefreshTimer = null;
+    refreshSounds().catch((error) => log(`sound refresh failed: ${error.message}`));
+  }, 400);
+}
+
+const conversions = new Map();
+
+function cacheKey(sound) {
+  return crypto
+    .createHash('sha1')
+    .update(`${CACHE_VERSION}|${TARGET_RMS_DB}|${sound.id}|${sound.size}|${Math.round(sound.mtimeMs)}`)
+    .digest('hex');
+}
+
+// Mean and peak level of the source file in dBFS, or null when unmeasurable.
+function measureLevels(file) {
+  return new Promise((resolve) => {
+    const ff = spawn('ffmpeg', [
+      '-hide_banner', '-nostats',
+      '-i', file,
+      '-t', String(MAX_SECONDS),
+      '-af', 'volumedetect',
+      '-f', 'null', '-',
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+    let stderr = '';
+    ff.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      if (stderr.length > 8000) stderr = stderr.slice(-8000);
+    });
+    ff.on('error', () => resolve(null));
+    ff.on('close', () => {
+      const mean = /mean_volume:\s*(-?\d+(?:\.\d+)?) dB/.exec(stderr);
+      const peak = /max_volume:\s*(-?\d+(?:\.\d+)?) dB/.exec(stderr);
+      if (!mean || !peak) return resolve(null);
+      resolve({ mean: Number(mean[1]), peak: Number(peak[1]) });
+    });
+  });
+}
+
+async function toPcm(sound) {
+  const key = cacheKey(sound);
+  const out = path.join(CACHE_DIR, `${key}.pcm`);
+
+  try {
+    const stat = await fsp.stat(out);
+    if (stat.size > 0) return out;
+  } catch {
+    // not cached yet
+  }
+
+  if (conversions.has(key)) return conversions.get(key);
+
+  const job = (async () => {
+    await fsp.mkdir(CACHE_DIR, { recursive: true });
+    const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
+
+    // Loudness, not peak: a sustained horn and a short bell should sit at a
+    // similar perceived level. Aim for -16 dBFS RMS and never exceed
+    // -1.5 dBFS peak, so meme sounds are audible without being painful.
+    const levels = await measureLevels(sound.file);
+    const gain = levels
+      ? Math.max(0, Math.min(
+        MAX_GAIN_DB,
+        TARGET_RMS_DB - levels.mean,
+        TARGET_PEAK_DB - levels.peak,
+      ))
+      : 0;
+    const filters = ['-af', `volume=${gain.toFixed(2)}dB`];
+
+    await new Promise((resolve, reject) => {
+      const ff = spawn('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', sound.file,
+        '-t', String(MAX_SECONDS),
+        ...filters,
+        '-ac', '1',
+        '-ar', '48000',
+        '-f', 's16le',
+        '-acodec', 'pcm_s16le',
+        tmp,
+      ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+      let stderr = '';
+      ff.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+        if (stderr.length > 4000) stderr = stderr.slice(-4000);
+      });
+      ff.on('error', reject);
+      ff.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg exited with ${code}: ${stderr.trim().slice(0, 300)}`));
+      });
+    });
+    await fsp.rename(tmp, out);
+    log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, gain ${gain >= 0 ? '+' : ''}${gain.toFixed(1)} dB)`);
+    return out;
+  })();
+
+  conversions.set(key, job);
+  try {
+    return await job;
+  } finally {
+    conversions.delete(key);
+  }
+}
+
+async function readPcm(sound) {
+  const file = await toPcm(sound);
+  const buffer = await fsp.readFile(file);
+  if (buffer.byteOffset % 2 !== 0) {
+    return new Int16Array(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength));
+  }
+  return new Int16Array(buffer.buffer, buffer.byteOffset, buffer.byteLength >> 1);
+}
+
+async function soundPayload(sound) {
+  let cached = false;
+  try {
+    const stat = await fsp.stat(path.join(CACHE_DIR, `${cacheKey(sound)}.pcm`));
+    cached = stat.size > 0;
+  } catch {
+    cached = false;
+  }
+  return { id: sound.id, name: sound.name, emoji: sound.emoji, group: sound.group, cached };
+}
+
+// ---------------------------------------------------------------- Uploads
+//
+// Anyone in the server may add a sound, even while not sitting in a voice
+// channel: uploading is deliberately independent of the playback permission.
+
+function slugifyFilename(value) {
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
+function probeAudio(file) {
+  return new Promise((resolve) => {
+    const probe = spawn('ffprobe', [
+      '-v', 'error',
+      '-select_streams', 'a:0',
+      '-show_entries', 'stream=codec_type',
+      '-of', 'csv=p=0',
+      file,
+    ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let output = '';
+    probe.stdout.on('data', (chunk) => { output += chunk.toString(); });
+    probe.on('error', () => resolve(false));
+    probe.on('close', (code) => resolve(code === 0 && output.trim().startsWith('audio')));
+  });
+}
+
+async function requireServerMember(userId) {
+  for (const serverId of SERVER_IDS) {
+    try {
+      await requireMember(serverId, userId);
+      return;
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+  throw new HttpError(403, 'Вы не участник сервера с саундбордом');
+}
+
+async function uploadSound(req, token) {
+  const user = await requireUser(token);
+  await requireServerMember(user._id);
+
+  const header = req.headers['x-filename'];
+  if (typeof header !== 'string' || !header) throw new HttpError(400, 'Не указано имя файла');
+
+  let original = header;
+  try {
+    original = decodeURIComponent(header);
+  } catch {
+    // use the header as is
+  }
+
+  const ext = path.extname(original).toLowerCase();
+  if (!AUDIO_EXT.has(ext)) {
+    throw new HttpError(400, `Формат не поддерживается. Можно: ${[...AUDIO_EXT].join(', ')}`);
+  }
+
+  const base = slugifyFilename(path.basename(original, path.extname(original))) || 'sound';
+  const dir = path.join(SOUNDS_DIR, 'custom');
+  await fsp.mkdir(dir, { recursive: true });
+
+  let target = '';
+  let id = '';
+  for (let n = 1; n <= 999; n += 1) {
+    const filename = n === 1 ? `${base}${ext}` : `${base}-${n}${ext}`;
+    target = path.join(dir, filename);
+    if (!fs.existsSync(target)) {
+      id = `custom/${filename.slice(0, -ext.length)}`;
+      break;
+    }
+  }
+  if (!id) throw new HttpError(409, 'Слишком много файлов с таким именем');
+
+  const tmp = `${target}.${process.pid}.${Date.now()}.part`;
+  let handle = null;
+  let size = 0;
+  try {
+    handle = await fsp.open(tmp, 'w');
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > MAX_UPLOAD_BYTES) {
+        throw new HttpError(413, `Файл больше ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} МБ`);
+      }
+      await handle.write(chunk);
+    }
+    await handle.close();
+    handle = null;
+
+    if (size === 0) throw new HttpError(400, 'Пустой файл');
+    if (!(await probeAudio(tmp))) throw new HttpError(400, 'В файле не найден звук');
+
+    await fsp.rename(tmp, target);
+  } catch (error) {
+    try { await handle?.close(); } catch {}
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+
+  await refreshSounds({ force: true });
+  log(`uploaded ${id} by ${user.username} (${size} bytes)`);
+
+  const { byId } = await loadSounds(true);
+  const sound = byId.get(id);
+  return {
+    ok: true,
+    sound: sound ? await soundPayload(sound) : { id },
+    sounds: (await soundsPayload()).sounds,
+  };
+}
+
+// ------------------------------------------------------- Edit and delete
+//
+// Any member of the server may rename a sound or pick another emoji, and may
+// delete any sound. Built-in files live on the host bind mount
+// (./soundboard/sounds/builtin), so deleting one persists across rebuilds; it
+// can be restored by putting the file back into that folder.
+
+async function writeMeta(meta) {
+  const file = path.join(SOUNDS_DIR, 'meta.json');
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  await fsp.writeFile(tmp, `${JSON.stringify(meta, null, 2)}\n`);
+  await fsp.rename(tmp, file);
+}
+
+async function updateSoundMeta(req, token) {
+  const body = await readJson(req);
+  const id = typeof body.id === 'string' ? body.id : '';
+  if (!id) throw new HttpError(400, 'Не указан звук');
+
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 60) : '';
+  const emoji = typeof body.emoji === 'string' ? body.emoji.trim().slice(0, 16) : '';
+  if (!name && !emoji) throw new HttpError(400, 'Укажите название или эмодзи');
+
+  const user = await requireUser(token);
+  await requireServerMember(user._id);
+
+  const { byId } = await loadSounds(true);
+  const sound = byId.get(id);
+  if (!sound) throw new HttpError(404, 'Звук не найден');
+
+  const meta = await readMeta();
+  const current = meta[id] && typeof meta[id] === 'object' ? meta[id] : {};
+  meta[id] = {
+    ...current,
+    name: name || sound.name,
+    emoji: emoji || sound.emoji,
+  };
+  await writeMeta(meta);
+  await refreshSounds({ force: true });
+  log(`edited ${id} by ${user.username}`);
+
+  const { byId: fresh } = await loadSounds(true);
+  const updated = fresh.get(id);
+  return {
+    ok: true,
+    sound: updated ? await soundPayload(updated) : { id },
+    sounds: (await soundsPayload()).sounds,
+  };
+}
+
+async function deleteSound(req, token) {
+  const body = await readJson(req);
+  const id = typeof body.id === 'string' ? body.id : '';
+  if (!id) throw new HttpError(400, 'Не указан звук');
+
+  const user = await requireUser(token);
+  await requireServerMember(user._id);
+
+  const { byId } = await loadSounds(true);
+  const sound = byId.get(id);
+  if (!sound) throw new HttpError(404, 'Звук не найден');
+
+  const file = path.resolve(sound.file);
+  const root = path.resolve(SOUNDS_DIR);
+  if (!file.startsWith(`${root}${path.sep}`)) throw new HttpError(403, 'Недопустимый путь');
+
+  await fsp.rm(file, { force: true });
+  await fsp.rm(path.join(CACHE_DIR, `${cacheKey(sound)}.pcm`), { force: true }).catch(() => {});
+
+  const meta = await readMeta();
+  if (meta[id]) {
+    delete meta[id];
+    await writeMeta(meta);
+  }
+  await refreshSounds({ force: true });
+  log(`deleted ${id} by ${user.username}`);
+
+  return { ok: true, sounds: (await soundsPayload()).sounds };
+}
+
+// ---------------------------------------------------------------- Voice
+
+const sessions = new Map();
+
+class ChannelSession {
+  constructor(channelId) {
+    this.channelId = channelId;
+    this.room = null;
+    this.source = null;
+    this.track = null;
+    this.queue = [];
+    this.playing = false;
+    this.connecting = null;
+    this.idleTimer = null;
+    this.closed = false;
+  }
+
+  get connected() {
+    return Boolean(this.room?.isConnected);
+  }
+
+  async ensureConnected() {
+    if (this.connected) return;
+    if (this.connecting) return this.connecting;
+
+    this.connecting = (async () => {
+      // No join_call here on purpose: it would register a voice state and the
+      // bot would show up in the channel for everyone. A self-signed token is
+      // enough for LiveKit to let us publish.
+      const token = liveKitToken({
+        room: this.channelId,
+        identity: BOT_USER_ID || 'soundboard',
+        name: 'Soundboard',
+      });
+
+      const room = new Room();
+      await room.connect(LIVEKIT_URL, token, { autoSubscribe: false, dynacast: false });
+
+      const source = new AudioSource(48000, 1, 1000);
+      const track = LocalAudioTrack.createAudioTrack('soundboard', source);
+      await room.localParticipant.publishTrack(track, {
+        name: 'soundboard',
+        source: TrackSource.SOURCE_MICROPHONE,
+      });
+
+      room.on(RoomEvent.Disconnected, () => {
+        log(`livekit disconnected from ${this.channelId}`);
+        this.reset();
+      });
+
+      this.room = room;
+      this.source = source;
+      this.track = track;
+      log(`publishing to ${this.channelId} (room ${room.name || '?'}) without joining the call`);
+    })();
+
+    try {
+      await this.connecting;
+    } catch (error) {
+      this.connecting = null;
+      sessions.delete(this.channelId);
+      try { await this.teardown(); } catch {}
+      throw error;
+    } finally {
+      this.connecting = null;
+    }
+  }
+
+  enqueue(pcm, meta = {}) {
+    this.queue.push({ pcm, meta });
+    this.touch();
+    void this.pump();
+  }
+
+  async pump() {
+    if (this.playing) return;
+    this.playing = true;
+    try {
+      while (this.queue.length && !this.closed) {
+        const { pcm, meta } = this.queue.shift();
+        await this.playPcm(pcm, meta);
+      }
+    } catch (error) {
+      log(`playback error in ${this.channelId}: ${error.message}`);
+      this.queue.length = 0;
+      await this.teardown();
+    } finally {
+      this.playing = false;
+      this.touch();
+    }
+  }
+
+  async playPcm(pcm, meta = {}) {
+    if (!this.source) throw new Error('audio source is not ready');
+    const durationMs = Math.round((pcm.length / 48000) * 1000);
+    // Tell every open client who started this sound, so the UI can show the
+    // requester as speaking for exactly as long as it plays.
+    broadcastSse('play', {
+      channelId: this.channelId,
+      soundId: meta.soundId || '',
+      name: meta.name || '',
+      emoji: meta.emoji || '',
+      userId: meta.userId || '',
+      username: meta.username || '',
+      displayName: meta.displayName || meta.username || '',
+      avatar: meta.avatar || '',
+      durationMs,
+      at: Date.now(),
+    });
+    let nextAt = performance.now() - LEAD_MS;
+    for (let offset = 0; offset < pcm.length; offset += FRAME_SAMPLES) {
+      if (this.closed) return;
+      const chunk = pcm.subarray(offset, Math.min(offset + FRAME_SAMPLES, pcm.length));
+      // @livekit/rtc-node builds the native frame from data.buffer and ignores
+      // the view's byteOffset/byteLength. Passing a subarray therefore made the
+      // source replay the first 20 ms of the file for the whole sound. Copy
+      // every frame into its own buffer so the native side sees the right audio.
+      const frameData = new Int16Array(FRAME_SAMPLES);
+      frameData.set(chunk);
+      await this.source.captureFrame(
+        new AudioFrame(frameData, 48000, 1, FRAME_SAMPLES),
+      );
+      nextAt += FRAME_MS;
+      const delay = nextAt - performance.now();
+      if (delay > 0) await sleep(delay);
+    }
+  }
+
+  touch() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      if (this.queue.length === 0 && !this.playing) {
+        log(`idle, stopping publishing in ${this.channelId}`);
+        void this.teardown();
+      }
+    }, IDLE_MS);
+  }
+
+  reset() {
+    this.room = null;
+    this.source = null;
+    this.track = null;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    sessions.delete(this.channelId);
+  }
+
+  async teardown() {
+    if (this.closed) return;
+    this.closed = true;
+    this.queue.length = 0;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    try { await this.room?.disconnect(); } catch {}
+    try { await this.track?.close(); } catch {}
+    this.room = null;
+    this.source = null;
+    this.track = null;
+    sessions.delete(this.channelId);
+    log(`stopped publishing in ${this.channelId}`);
+  }
+}
+
+function sessionFor(channelId, create = true) {
+  let session = sessions.get(channelId);
+  if (!session && create) {
+    session = new ChannelSession(channelId);
+    sessions.set(channelId, session);
+  }
+  return session;
+}
+
+// ---------------------------------------------------------------- HTTP
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+async function readJson(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 16 * 1024) throw new HttpError(413, 'Слишком большой запрос');
+    chunks.push(chunk);
+  }
+  if (!chunks.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'Некорректный JSON');
+  }
+}
+
+function sessionToken(req, body) {
+  const header = req.headers['x-session-token'];
+  if (typeof header === 'string' && header) return header;
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) return auth.slice(7);
+  if (body && typeof body.token === 'string' && body.token) return body.token;
+  return '';
+}
+
+async function requireUser(token) {
+  if (!token) throw new HttpError(401, 'Нужно войти в Stoat');
+  return apiFetch('/users/@me', { token });
+}
+
+// Membership lookups are the most rate-limited calls, and they change rarely.
+// Cache positives for a few minutes and negatives briefly.
+const MEMBER_TTL_MS = 5 * 60 * 1000;
+const MEMBER_NEGATIVE_TTL_MS = 60 * 1000;
+const memberCache = new Map();
+
+async function requireMember(serverId, userId) {
+  const key = `${serverId}|${userId}`;
+  const cached = memberCache.get(key);
+  if (cached) {
+    const ttl = cached.ok ? MEMBER_TTL_MS : MEMBER_NEGATIVE_TTL_MS;
+    if (Date.now() - cached.at < ttl) {
+      if (cached.ok) return;
+      throw cached.error;
+    }
+    memberCache.delete(key);
+  }
+
+  try {
+    await apiFetch(`/servers/${serverId}/members/${userId}`, { bot: true });
+  } catch (error) {
+    if (error.status === 404) {
+      memberCache.set(key, { at: Date.now(), ok: false, error });
+    } else {
+      log(`member check failed for ${userId} in ${serverId}: ${error.apiType || error.status || error.message}`);
+    }
+    throw error;
+  }
+
+  memberCache.set(key, { at: Date.now(), ok: true });
+}
+
+// Stoat v0.16 has no REST route that lists the servers of a user (the client
+// gets them from the Ready event), so the soundboard is pointed at the
+// server(s) configured in SERVER_ID / SERVER_IDS.
+async function listChannels(token) {
+  const me = await requireUser(token);
+  const channels = [];
+
+  for (const serverId of SERVER_IDS) {
+    let server;
+    try {
+      server = await apiFetch(`/servers/${serverId}`, { bot: true });
+    } catch {
+      continue;
+    }
+
+    try {
+      await requireMember(serverId, BOT_USER_ID);
+      await requireMember(serverId, me._id);
+    } catch {
+      continue; // the bot or the user is not in this server
+    }
+
+    for (const channelId of server.channels || []) {
+      try {
+        const channel = await apiFetch(`/channels/${channelId}`, { token });
+        if (channel && channel.voice && channel.server) {
+          channels.push({
+            id: channel._id,
+            name: channel.name,
+            serverId: server._id,
+            serverName: server.name,
+            joined: false,
+          });
+        }
+      } catch {
+        // channel may have vanished between requests
+      }
+    }
+  }
+
+  const voiceChannelId = await currentVoiceChannel(me._id);
+  for (const channel of channels) channel.joined = channel.id === voiceChannelId;
+
+  return { me: { id: me._id, username: me.username }, channels, voiceChannelId };
+}
+
+async function playSound(req, token) {
+  const body = await readJson(req);
+  const channelId = typeof body.channelId === 'string' ? body.channelId : '';
+  const soundId = typeof body.soundId === 'string' ? body.soundId : '';
+  if (!channelId || !soundId) throw new HttpError(400, 'Нужны channelId и soundId');
+
+  const user = await requireUser(token);
+
+  const channel = await apiFetch(`/channels/${channelId}`, { bot: true });
+  if (!channel?.voice || !channel.server) {
+    throw new HttpError(400, 'Это не голосовой канал');
+  }
+
+  try {
+    await requireMember(channel.server, user._id);
+  } catch (error) {
+    if (error.status === 404) throw new HttpError(403, 'Вы не участник этого сервера');
+    throw new HttpError(503, 'Stoat API временно недоступен, попробуйте ещё раз');
+  }
+
+  // Sounds may only be played into the channel the user is currently sitting
+  // in. Redis is the source of truth the API itself uses (vc_members:<id>).
+  await requireVoiceChannel(channelId, user._id);
+
+  const { byId } = await loadSounds();
+  const sound = byId.get(soundId);
+  if (!sound) throw new HttpError(404, 'Такого звука нет');
+
+  const last = lastPlayed.get(user._id) || 0;
+  const now = Date.now();
+  if (now - last < MIN_INTERVAL_MS) {
+    const wait = Math.ceil((MIN_INTERVAL_MS - (now - last)) / 1000);
+    throw new HttpError(429, `Слишком часто, подождите ${wait} с`);
+  }
+
+  const session = sessionFor(channelId);
+  if (session.queue.length >= MAX_QUEUED) {
+    throw new HttpError(429, 'Очередь звуков переполнена');
+  }
+  lastPlayed.set(user._id, now);
+
+  await session.ensureConnected();
+  const pcm = await readPcm(sound);
+  const avatarId = user.avatar && (user.avatar._id || user.avatar.id);
+  session.enqueue(pcm, {
+    soundId: sound.id,
+    name: sound.name,
+    emoji: sound.emoji,
+    userId: user._id,
+    username: user.username,
+    displayName: user.display_name || user.username,
+    // The client rings the avatar of whoever started the sound. A default
+    // avatar URL contains the user id, a custom one does not, so send the
+    // exact URL the client will see in the DOM.
+    avatar: avatarId
+      ? `/autumn/avatars/${avatarId}`
+      : `/api/users/${user._id}/default_avatar`,
+  });
+  log(`play "${sound.id}" by ${user.username} in ${channelId}`);
+
+  return {
+    ok: true,
+    sound: { id: sound.id, name: sound.name, emoji: sound.emoji },
+    queued: session.queue.length,
+  };
+}
+
+const lastPlayed = new Map();
+
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  let pathname = decodeURIComponent(url.pathname);
+
+  if (pathname === BASE) {
+    res.writeHead(302, { Location: `${BASE}/` });
+    res.end();
+    return;
+  }
+  if (!pathname.startsWith(`${BASE}/`)) {
+    sendJson(res, 404, { error: 'Not found' });
+    return;
+  }
+  const route = pathname.slice(BASE.length) || '/';
+
+  if (route === '/api/events' && req.method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write('retry: 3000\n\n');
+    sseClients.add(res);
+
+    const heartbeat = setInterval(() => {
+      try { res.write(': ping\n\n'); } catch { sseClients.delete(res); }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
+
+    soundsPayload()
+      .then(({ sounds }) => res.write(`event: sounds\ndata: ${JSON.stringify({ sounds })}\n\n`))
+      .catch((error) => log(`sse initial sounds failed: ${error.message}`));
+    return;
+  }
+
+  if (route === '/api/config' && req.method === 'GET') {
+    const { sounds } = await soundsPayload();
+    sendJson(res, 200, {
+      botUserId: BOT_USER_ID,
+      defaultChannelId: process.env.VOICE_CHANNEL_ID || '',
+      sounds,
+      maxSeconds: MAX_SECONDS,
+      minIntervalMs: MIN_INTERVAL_MS,
+      maxUploadMb: Math.round(MAX_UPLOAD_BYTES / 1024 / 1024),
+    });
+    return;
+  }
+
+  if (route === '/api/channels' && req.method === 'GET') {
+    const token = sessionToken(req, null);
+    sendJson(res, 200, await listChannels(token));
+    return;
+  }
+
+  if (route === '/api/voice' && req.method === 'GET') {
+    const token = sessionToken(req, null);
+    const me = await requireUser(token);
+    sendJson(res, 200, { channelId: await currentVoiceChannel(me._id) });
+    return;
+  }
+
+  if (route === '/api/play' && req.method === 'POST') {
+    const token = sessionToken(req, null);
+    sendJson(res, 202, await playSound(req, token));
+    return;
+  }
+
+  if (route === '/api/sounds' && req.method === 'POST') {
+    const token = sessionToken(req, null);
+    sendJson(res, 201, await uploadSound(req, token));
+    return;
+  }
+
+  if (route === '/api/sounds/update' && req.method === 'POST') {
+    const token = sessionToken(req, null);
+    sendJson(res, 200, await updateSoundMeta(req, token));
+    return;
+  }
+
+  if (route === '/api/sounds/delete' && req.method === 'POST') {
+    const token = sessionToken(req, null);
+    sendJson(res, 200, await deleteSound(req, token));
+    return;
+  }
+
+  if (route === '/api/status' && req.method === 'GET') {
+    sendJson(res, 200, {
+      channels: [...sessions.values()]
+        .filter((session) => session.connected || session.connecting)
+        .map((session) => ({
+          id: session.channelId,
+          connected: session.connected,
+          playing: session.playing,
+          queued: session.queue.length,
+        })),
+    });
+    return;
+  }
+
+  if (route === '/api/health' && req.method === 'GET') {
+    sendJson(res, 200, { ok: true, sessions: sessions.size });
+    return;
+  }
+
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    const file = route === '/' ? 'index.html' : route.slice(1);
+    if (!/^[\w.\-/]+$/.test(file) || file.includes('..')) {
+      sendJson(res, 404, { error: 'Not found' });
+      return;
+    }
+    const full = path.join(__dirname, 'public', file);
+    try {
+      const stat = await fsp.stat(full);
+      if (!stat.isFile()) throw new Error('not a file');
+      res.writeHead(200, {
+        'Content-Type': MIME[path.extname(full).toLowerCase()] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+        'Content-Length': stat.size,
+        'X-Content-Type-Options': 'nosniff',
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        fs.createReadStream(full).pipe(res);
+      }
+      return;
+    } catch {
+      sendJson(res, 404, { error: 'Not found' });
+      return;
+    }
+  }
+
+  sendJson(res, 405, { error: 'Method not allowed' });
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((error) => {
+    const status = error instanceof HttpError ? error.status : 500;
+    if (status >= 500) log(`error ${req.method} ${req.url}: ${error.message}`);
+    if (!res.headersSent) {
+      sendJson(res, status, { error: error.message || 'Внутренняя ошибка' });
+    } else {
+      res.end();
+    }
+  });
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  log(`soundboard listening on :${PORT} (base ${BASE}, api ${API_URL}, livekit ${LIVEKIT_URL})`);
+  loadSounds(true)
+    .then(({ list }) => {
+      soundsSignature = soundsSignatureOf(list);
+      log(`found ${list.length} sounds in ${SOUNDS_DIR}`);
+    })
+    .catch((error) => log(`sound scan failed: ${error.message}`));
+
+  redisCommand('PING')
+    .then(() => log(`redis ok at ${redisTarget.host}:${redisTarget.port}`))
+    .catch((error) => log(`redis unavailable: ${error.message}`));
+
+  try {
+    fs.watch(SOUNDS_DIR, { recursive: true }, scheduleSoundsRefresh)
+      .on('error', (error) => log(`sound watch failed: ${error.message}`));
+  } catch (error) {
+    log(`sound watch unavailable: ${error.message}`);
+  }
+
+  // Backstop for filesystems where inotify does not report changes.
+  setInterval(() => {
+    refreshSounds().catch((error) => log(`sound poll failed: ${error.message}`));
+  }, 30000);
+});
+
+async function shutdown(signal) {
+  log(`${signal}, shutting down`);
+  server.close();
+  await Promise.all([...sessions.values()].map((session) => session.teardown()));
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));

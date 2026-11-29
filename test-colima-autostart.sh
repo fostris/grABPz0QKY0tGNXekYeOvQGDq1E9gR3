@@ -1,0 +1,8 @@
+#!/bin/bash
+export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+echo '--- script content'
+cat /opt/homebrew/bin/colima-autostart.sh
+echo '--- run it now to see the real exit code'
+/bin/bash /opt/homebrew/bin/colima-autostart.sh; echo "exit=$?"
+echo '--- launchd state after'
+launchctl list | grep -i colima

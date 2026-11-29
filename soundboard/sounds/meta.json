@@ -1,0 +1,14 @@
+{
+  "builtin/fanfare": { "name": "Фанфары", "emoji": "🎺" },
+  "builtin/airhorn": { "name": "Airhorn", "emoji": "📢" },
+  "builtin/drumroll": { "name": "Барабанная дробь", "emoji": "🥁" },
+  "builtin/rimshot": { "name": "Римшот", "emoji": "🥁" },
+  "builtin/sad-trombone": { "name": "Грустный тромбон", "emoji": "🎺" },
+  "builtin/buzzer": { "name": "Неверно", "emoji": "❌" },
+  "builtin/ding": { "name": "Дзынь", "emoji": "🔔" },
+  "builtin/coin": { "name": "Монетка", "emoji": "🪙" },
+  "builtin/bruh": { "name": "Бруh", "emoji": "😐" },
+  "builtin/ogo": { "name": "Ого!", "emoji": "😲" },
+  "builtin/congrats": { "name": "Поздравляю!", "emoji": "🎉" },
+  "custom/audio-vocals": { "name": "Audio vocals", "emoji": "🔊" }
+}
