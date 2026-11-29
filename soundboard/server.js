@@ -487,6 +487,41 @@ function clampVolume(value) {
   return Math.round(Math.min(MAX_VOLUME, Math.max(MIN_VOLUME, n)));
 }
 
+// One volume for the whole board, also in percent. It lives next to the sounds
+// (soundboard/sounds/settings.json on the host) instead of meta.json, so it
+// survives rebuilds and can be edited by hand. The per-sound volume sits on
+// top of it: the resulting level is sound.volume * volume / 10000.
+const SETTINGS_FILE = path.join(SOUNDS_DIR, 'settings.json');
+let settingsCache = { mtimeMs: -1, size: -1, volume: DEFAULT_VOLUME };
+
+async function readSettings() {
+  try {
+    const stat = await fsp.stat(SETTINGS_FILE);
+    if (stat.mtimeMs === settingsCache.mtimeMs && stat.size === settingsCache.size) {
+      return { volume: settingsCache.volume };
+    }
+    const parsed = JSON.parse(await fsp.readFile(SETTINGS_FILE, 'utf8'));
+    const volume = clampVolume(parsed && parsed.volume);
+    settingsCache = { mtimeMs: stat.mtimeMs, size: stat.size, volume };
+    return { volume };
+  } catch {
+    // No file yet (or it was removed): the default level is in effect.
+    return { volume: DEFAULT_VOLUME };
+  }
+}
+
+async function writeSettings(settings) {
+  const tmp = `${SETTINGS_FILE}.${process.pid}.${Date.now()}.tmp`;
+  await fsp.writeFile(tmp, `${JSON.stringify(settings, null, 2)}\n`);
+  await fsp.rename(tmp, SETTINGS_FILE);
+  try {
+    const stat = await fsp.stat(SETTINGS_FILE);
+    settingsCache = { mtimeMs: stat.mtimeMs, size: stat.size, volume: settings.volume };
+  } catch {
+    settingsCache = { mtimeMs: -1, size: -1, volume: settings.volume };
+  }
+}
+
 async function loadSounds(force = false) {
   if (!force && Date.now() - soundCache.at < 3000) return soundCache;
 
@@ -535,6 +570,8 @@ async function loadSounds(force = false) {
 
 const sseClients = new Set();
 let soundsSignature = '';
+// Last shared volume sent to clients; used to broadcast only real changes.
+let masterVolume = DEFAULT_VOLUME;
 
 function broadcastSse(event, data) {
   if (!sseClients.size) return;
@@ -556,18 +593,30 @@ function soundsSignatureOf(list) {
 
 async function soundsPayload(force = false) {
   const { list } = await loadSounds(force);
-  return { list, sounds: await Promise.all(list.map(soundPayload)) };
+  const { volume } = await readSettings();
+  return {
+    list,
+    masterVolume: volume,
+    sounds: await Promise.all(list.map((sound) => soundPayload(sound, volume))),
+  };
 }
 
 async function refreshSounds({ force = false } = {}) {
-  const { list, sounds } = await soundsPayload(force);
+  const { list, sounds, masterVolume: volume } = await soundsPayload(force);
   const signature = soundsSignatureOf(list);
-  if (signature === soundsSignature) return sounds;
-  soundsSignature = signature;
+  if (signature !== soundsSignature) {
+    soundsSignature = signature;
+    broadcastSse('sounds', { sounds });
+    log(`sound list changed: ${sounds.length} sounds`);
+  }
 
-  broadcastSse('sounds', { sounds });
-
-  log(`sound list changed: ${sounds.length} sounds`);
+  // The shared volume can also be changed by editing settings.json directly,
+  // so every refresh (including the 30-second poll) double-checks it.
+  if (volume !== masterVolume) {
+    masterVolume = volume;
+    broadcastSse('settings', { masterVolume: volume });
+    log(`master volume is now ${volume}%`);
+  }
   return sounds;
 }
 
@@ -583,10 +632,24 @@ function scheduleSoundsRefresh() {
 
 const conversions = new Map();
 
-function cacheKey(sound) {
+// All converted files belong to one shared volume. When it changes, every key
+// changes too, so the old files are dead weight: drop them instead of letting
+// the cache grow with one copy per slider position.
+async function clearConversionCache() {
+  try {
+    const entries = await fsp.readdir(CACHE_DIR);
+    await Promise.all(entries
+      .filter((name) => name.endsWith('.pcm'))
+      .map((name) => fsp.rm(path.join(CACHE_DIR, name), { force: true })));
+  } catch {
+    // cache volume may not exist yet
+  }
+}
+
+function cacheKey(sound, master = DEFAULT_VOLUME) {
   return crypto
     .createHash('sha1')
-    .update(`${CACHE_VERSION}|${TARGET_RMS_DB}|${sound.id}|${sound.size}|${Math.round(sound.mtimeMs)}|${sound.volume}`)
+    .update(`${CACHE_VERSION}|${TARGET_RMS_DB}|${sound.id}|${sound.size}|${Math.round(sound.mtimeMs)}|${sound.volume}|${master}`)
     .digest('hex');
 }
 
@@ -617,7 +680,8 @@ function measureLevels(file) {
 }
 
 async function toPcm(sound) {
-  const key = cacheKey(sound);
+  const { volume: master } = await readSettings();
+  const key = cacheKey(sound, master);
   const out = path.join(CACHE_DIR, `${key}.pcm`);
 
   try {
@@ -644,12 +708,14 @@ async function toPcm(sound) {
         TARGET_PEAK_DB - levels.peak,
       ))
       : 0;
-    // The slider is relative to that matched level. A boost can push peaks
+    // The two sliders are relative to that matched level: the per-sound one in
+    // meta.json and the shared one in settings.json. A boost can push peaks
     // above the ceiling, so a look-ahead limiter catches them; a cut just
     // attenuates.
-    const volumeGain = 20 * Math.log10(sound.volume / 100);
+    const volumeGain = 20 * Math.log10((sound.volume / 100) * (master / 100));
     const gain = normaliseGain + volumeGain;
-    const chain = `volume=${gain.toFixed(2)}dB${volumeGain > 0 ? ',alimiter=limit=0.8414:level=0' : ''}`;
+    const boosted = sound.volume * master > 10000;
+    const chain = `volume=${gain.toFixed(2)}dB${boosted ? ',alimiter=limit=0.8414:level=0' : ''}`;
     const filters = ['-af', chain];
 
     await new Promise((resolve, reject) => {
@@ -677,7 +743,7 @@ async function toPcm(sound) {
       });
     });
     await fsp.rename(tmp, out);
-    log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, volume ${sound.volume}%, gain ${gain >= 0 ? '+' : ''}${gain.toFixed(1)} dB)`);
+    log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, volume ${sound.volume}% x ${master}%, gain ${gain >= 0 ? '+' : ''}${gain.toFixed(1)} dB)`);
     return out;
   })();
 
@@ -698,10 +764,10 @@ async function readPcm(sound) {
   return new Int16Array(buffer.buffer, buffer.byteOffset, buffer.byteLength >> 1);
 }
 
-async function soundPayload(sound) {
+async function soundPayload(sound, master = DEFAULT_VOLUME) {
   let cached = false;
   try {
-    const stat = await fsp.stat(path.join(CACHE_DIR, `${cacheKey(sound)}.pcm`));
+    const stat = await fsp.stat(path.join(CACHE_DIR, `${cacheKey(sound, master)}.pcm`));
     cached = stat.size > 0;
   } catch {
     cached = false;
@@ -817,9 +883,10 @@ async function uploadSound(req, token) {
 
   const { byId } = await loadSounds(true);
   const sound = byId.get(id);
+  const { volume: master } = await readSettings();
   return {
     ok: true,
-    sound: sound ? await soundPayload(sound) : { id },
+    sound: sound ? await soundPayload(sound, master) : { id },
     sounds: (await soundsPayload()).sounds,
   };
 }
@@ -875,9 +942,10 @@ async function updateSoundMeta(req, token) {
 
   const { byId: fresh } = await loadSounds(true);
   const updated = fresh.get(id);
+  const { volume: master } = await readSettings();
   return {
     ok: true,
-    sound: updated ? await soundPayload(updated) : { id },
+    sound: updated ? await soundPayload(updated, master) : { id },
     sounds: (await soundsPayload()).sounds,
   };
 }
@@ -899,7 +967,8 @@ async function deleteSound(req, token) {
   if (!file.startsWith(`${root}${path.sep}`)) throw new HttpError(403, 'Недопустимый путь');
 
   await fsp.rm(file, { force: true });
-  await fsp.rm(path.join(CACHE_DIR, `${cacheKey(sound)}.pcm`), { force: true }).catch(() => {});
+  const { volume: master } = await readSettings();
+  await fsp.rm(path.join(CACHE_DIR, `${cacheKey(sound, master)}.pcm`), { force: true }).catch(() => {});
 
   const meta = await readMeta();
   if (meta[id]) {
@@ -910,6 +979,38 @@ async function deleteSound(req, token) {
   log(`deleted ${id} by ${user.username}`);
 
   return { ok: true, sounds: (await soundsPayload()).sounds };
+}
+
+// ------------------------------------------------------------- Shared volume
+//
+// One slider for every sound. Changing it re-converts the sounds lazily (the
+// new value is part of the conversion cache key) and tells every open page and
+// client panel about the new level over SSE.
+
+async function updateSettings(req, token) {
+  const body = await readJson(req);
+  if (body.volume === undefined || body.volume === null || body.volume === '') {
+    throw new HttpError(400, 'Не указана громкость');
+  }
+  const value = Number(body.volume);
+  if (!Number.isFinite(value)) throw new HttpError(400, 'Некорректная громкость');
+  const volume = clampVolume(value);
+
+  const user = await requireUser(token);
+  await requireServerMember(user._id);
+
+  const current = await readSettings();
+  await writeSettings({ volume });
+  if (current.volume !== volume) await clearConversionCache();
+
+  await refreshSounds({ force: true });
+  log(`master volume set to ${volume}% by ${user.username}`);
+
+  return {
+    ok: true,
+    masterVolume: volume,
+    sounds: (await soundsPayload()).sounds,
+  };
 }
 
 // ---------------------------------------------------------------- Voice
@@ -1315,11 +1416,12 @@ async function handle(req, res) {
   }
 
   if (route === '/api/config' && req.method === 'GET') {
-    const { sounds } = await soundsPayload();
+    const { sounds, masterVolume } = await soundsPayload();
     sendJson(res, 200, {
       botUserId: BOT_USER_ID,
       defaultChannelId: process.env.VOICE_CHANNEL_ID || '',
       sounds,
+      masterVolume,
       maxSeconds: MAX_SECONDS,
       minIntervalMs: MIN_INTERVAL_MS,
       maxUploadMb: Math.round(MAX_UPLOAD_BYTES / 1024 / 1024),
@@ -1387,6 +1489,12 @@ async function handle(req, res) {
   if (route === '/api/sounds/delete' && req.method === 'POST') {
     const token = sessionToken(req, null);
     sendJson(res, 200, await deleteSound(req, token));
+    return;
+  }
+
+  if (route === '/api/settings' && req.method === 'POST') {
+    const token = sessionToken(req, null);
+    sendJson(res, 200, await updateSettings(req, token));
     return;
   }
 
@@ -1464,6 +1572,13 @@ server.listen(PORT, '0.0.0.0', () => {
   redisCommand('PING')
     .then(() => log(`redis ok at ${redisTarget.host}:${redisTarget.port}`))
     .catch((error) => log(`redis unavailable: ${error.message}`));
+
+  readSettings()
+    .then(({ volume }) => {
+      masterVolume = volume;
+      log(`master volume is ${volume}%`);
+    })
+    .catch((error) => log(`settings read failed: ${error.message}`));
 
   try {
     fs.watch(SOUNDS_DIR, { recursive: true }, scheduleSoundsRefresh)

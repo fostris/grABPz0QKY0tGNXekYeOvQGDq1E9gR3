@@ -11,6 +11,7 @@ livekit.yml
 livekit.mac.yml
 secrets.env
 soundboard.env
+soundboard/sounds/settings.json
 certs/
 acme/
 

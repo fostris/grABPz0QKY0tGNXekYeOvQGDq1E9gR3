@@ -5,12 +5,13 @@
 // prepends a self-contained IIFE to the app bundle on every container start.
 // The UI lives in a shadow root, so client styles and ours cannot leak into
 // each other. Data comes from the soundboard service (same origin):
-//   GET  /soundboard/api/config            sounds + defaults
+//   GET  /soundboard/api/config            sounds + defaults + master volume
 //   GET  /soundboard/api/channels  (auth)  channels the user may play into
 //   GET  /soundboard/api/voice     (auth)  channel the user is sitting in
 //   GET  /soundboard/api/events            SSE: live sound list updates
 //   POST /soundboard/api/play      (auth)  { channelId, soundId }
 //   POST /soundboard/api/sounds    (auth)  raw file + X-Filename
+//   POST /soundboard/api/settings  (auth)  { volume }
 // The session token is the one the client already keeps in localStorage.auth.
 //
 // The bot publishes audio without joining the voice channel, so Stoat has no
@@ -23,7 +24,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.SOUNDBOARD_WEB_DIR || "/app/dist_injected";
-const TAG = "soundboard-patch-7";
+const TAG = "soundboard-patch-8";
 const MARK = "__stoatSoundboardPatch";
 const BOT_ID = process.env.SOUNDBOARD_BOT_USER_ID || "01M8HHWR1FNAY1REAYEHNFRXK6";
 
@@ -112,6 +113,10 @@ const SNIPPET = String.raw`(() => {
 		'.emoji-pop button:hover{background:rgba(255,255,255,.14)}',
 		'.note{display:none;margin:0 0 8px;padding:7px 8px;border-radius:8px;font-size:11px;line-height:1.35;color:#ffd7a3;background:rgba(255,184,92,.09);border:1px solid rgba(255,184,92,.28)}',
 		'.note.show{display:block}',
+		'.master{display:flex;align-items:center;gap:6px;margin:0 0 8px;padding:0 2px;font-size:11px;color:#eee}',
+		'.master-label{flex:none;opacity:.7}',
+		'.master-vol{flex:1;min-width:0;height:20px;margin:0;padding:0;border:0;background:transparent;accent-color:#5865f2;cursor:pointer}',
+		'.master-out{flex:none;min-width:32px;text-align:right;font-variant-numeric:tabular-nums;opacity:.9}',
 		'.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}',
 		'.sound{display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 4px;border:0;border-radius:8px;background:rgba(255,255,255,.06);color:#eee;cursor:pointer;font:inherit;text-align:center;transition:background .12s ease}',
 		'.sound:hover{background:rgba(255,255,255,.15)}',
@@ -154,11 +159,14 @@ const SNIPPET = String.raw`(() => {
 		'<style>' + STYLE + '</style>' +
 		'<div class="wrap">' +
 		'<div class="panel" hidden>' +
-		'<div class="head"><span class="title">Саундборд</span><span class="ver">v7</span><span class="spacer"></span>' +
+		'<div class="head"><span class="title">Саундборд</span><span class="ver">v8</span><span class="spacer"></span>' +
 		'<button class="icon edit" title="Редактировать звуки">✎</button>' +
 		'<button class="icon up" title="Добавить звук">＋</button>' +
 		'<button class="icon refresh" title="Обновить">↻</button>' +
 		'<button class="icon close" title="Закрыть">✕</button></div>' +
+		'<div class="master"><span class="master-label">Общая громкость</span>' +
+		'<input class="master-vol" type="range" min="50" max="150" step="5" value="100">' +
+		'<output class="master-out">100%</output></div>' +
 		'<div class="note"></div>' +
 		'<div class="grid"></div>' +
 		'<div class="status"></div>' +
@@ -184,6 +192,8 @@ const SNIPPET = String.raw`(() => {
 	var els = {
 		panel: root.querySelector('.panel'),
 		fab: root.querySelector('.fab'),
+		master: root.querySelector('.master-vol'),
+		masterOut: root.querySelector('.master-out'),
 		note: root.querySelector('.note'),
 		grid: root.querySelector('.grid'),
 		status: root.querySelector('.status'),
@@ -225,6 +235,42 @@ const SNIPPET = String.raw`(() => {
 	function setStatus(text, kind) {
 		els.status.textContent = text || '';
 		els.status.className = 'status' + (kind ? ' ' + kind : '');
+	}
+
+	// One slider for every sound; the per-sound slider in the editor is
+	// relative to it.
+	function masterValue() {
+		var value = Number(els.master.value);
+		return isFinite(value) ? value : 100;
+	}
+
+	function renderMaster() {
+		els.masterOut.textContent = masterValue() + '%';
+	}
+
+	function applyMaster(volume, force) {
+		if (typeof volume !== 'number' || !isFinite(volume)) return;
+		if (state.config) state.config.masterVolume = volume;
+		if (force || document.activeElement !== els.master) {
+			els.master.value = String(volume);
+		}
+		renderMaster();
+	}
+
+	function saveMaster() {
+		var volume = masterValue();
+		var shown = volume;
+		els.master.disabled = true;
+		api('/api/settings', { method: 'POST', auth: true, body: { volume: volume } }).then(function (data) {
+			if (data && data.sounds) applySounds(data.sounds);
+			if (data && typeof data.masterVolume === 'number') shown = data.masterVolume;
+			applyMaster(shown, true);
+			setStatus('Общая громкость: ' + shown + '%', 'ok');
+		}).catch(function (err) {
+			setStatus(err.status === 401 ? 'Войдите в Stoat заново' : (err.message || 'Не получилось'), 'err');
+		}).then(function () {
+			els.master.disabled = false;
+		});
 	}
 
 	function ownChannel() {
@@ -536,6 +582,7 @@ const SNIPPET = String.raw`(() => {
 			state.config = results[0];
 			state.channels = results[1].channels || [];
 			state.voiceChannelId = results[1].voiceChannelId || null;
+			applyMaster(state.config.masterVolume, true);
 			if (state.config.botUserId && window.__stoatHiddenUserIds) {
 				window.__stoatHiddenUserIds.add(state.config.botUserId);
 			}
@@ -750,6 +797,12 @@ const SNIPPET = String.raw`(() => {
 				if (state.loaded) renderSounds();
 			} catch (e) {}
 		});
+		events.addEventListener('settings', function (event) {
+			try {
+				var data = JSON.parse(event.data);
+				if (data && typeof data.masterVolume === 'number') applyMaster(data.masterVolume);
+			} catch (e) {}
+		});
 		events.addEventListener('play', function (event) {
 			try {
 				var data = JSON.parse(event.data);
@@ -802,6 +855,8 @@ const SNIPPET = String.raw`(() => {
 	});
 	els.mVol.addEventListener('input', renderVolume);
 	els.mVol.addEventListener('change', stopPreview);
+	els.master.addEventListener('input', renderMaster);
+	els.master.addEventListener('change', saveMaster);
 	els.modal.addEventListener('click', function (event) {
 		if (event.target === els.modal) closeEditor();
 	});

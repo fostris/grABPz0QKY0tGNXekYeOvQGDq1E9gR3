@@ -33,6 +33,12 @@
       <button class="icon-btn" id="edit" title="Редактировать звуки" aria-label="Редактировать звуки">✎</button>
       <button class="icon-btn" id="upload" title="Добавить звук" aria-label="Добавить звук">＋</button>
       <input type="file" id="file" accept="audio/*,.ogg,.oga,.mp3,.wav,.flac,.m4a,.opus,.aac,.webm" hidden>
+      <div class="master-row">
+        <label for="masterVolume">Общая громкость</label>
+        <input id="masterVolume" type="range" min="50" max="150" step="5" value="100">
+        <output id="masterVolumeOut">100%</output>
+        <span class="master-note">сразу для всех звуков</span>
+      </div>
     </section>
 
     <section class="voice-note" id="voiceNote" hidden></section>

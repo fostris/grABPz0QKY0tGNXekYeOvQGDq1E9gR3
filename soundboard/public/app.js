@@ -29,6 +29,8 @@ const el = {
   mVolume: $('#mVolume'),
   mVolumeOut: $('#mVolumeOut'),
   mPreview: $('#mPreview'),
+  master: $('#masterVolume'),
+  masterOut: $('#masterVolumeOut'),
 };
 
 function getToken() {
@@ -102,6 +104,50 @@ function volumeValue() {
 
 function renderVolume() {
   el.mVolumeOut.textContent = `${volumeValue()}%`;
+}
+
+// The shared slider applies to every sound at once; the per-sound slider in
+// the editor stays relative to this level.
+function masterValue() {
+  const value = Number(el.master.value);
+  return Number.isFinite(value) ? value : 100;
+}
+
+function renderMaster() {
+  el.masterOut.textContent = `${masterValue()}%`;
+}
+
+function applyMaster(volume) {
+  const value = Number(volume);
+  if (!Number.isFinite(value)) return;
+  if (document.activeElement !== el.master) {
+    el.master.value = String(value);
+    renderMaster();
+  }
+}
+
+async function saveMaster() {
+  const volume = masterValue();
+  el.master.disabled = true;
+  try {
+    const data = await api('/api/settings', {
+      method: 'POST',
+      auth: true,
+      body: { volume },
+    });
+    applySounds(data.sounds);
+    applyMaster(data.masterVolume);
+    renderMaster();
+    toast(`Общая громкость: ${data.masterVolume ?? volume}%`, 'ok');
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin();
+      return;
+    }
+    toast(error.message, 'err');
+  } finally {
+    el.master.disabled = false;
+  }
 }
 
 let previewAudio = null;
@@ -409,6 +455,17 @@ function connectEvents() {
       // ignore malformed events
     }
   });
+
+  events.addEventListener('settings', (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      if (typeof data.masterVolume !== 'number') return;
+      if (state.soundboard) state.soundboard.masterVolume = data.masterVolume;
+      applyMaster(data.masterVolume);
+    } catch {
+      // ignore malformed events
+    }
+  });
 }
 
 async function uploadFile(file) {
@@ -584,6 +641,10 @@ async function loadAll() {
     state.soundboard = soundboard;
     state.channels = channels.channels || [];
     state.voiceChannelId = channels.voiceChannelId || null;
+    if (typeof soundboard.masterVolume === 'number') {
+      el.master.value = String(soundboard.masterVolume);
+    }
+    renderMaster();
     updateVoiceUi();
     pollStatus();
     startLoops();
@@ -646,6 +707,10 @@ el.mDelete.addEventListener('click', () => {
 });
 el.mVolume.addEventListener('input', renderVolume);
 el.mVolume.addEventListener('change', stopPreview);
+el.master.addEventListener('input', renderMaster);
+el.master.addEventListener('change', () => {
+  saveMaster();
+});
 el.mPreview.addEventListener('click', () => {
   if (previewAudio) stopPreview();
   else previewSound();
