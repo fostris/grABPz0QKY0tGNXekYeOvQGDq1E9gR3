@@ -24,7 +24,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.SOUNDBOARD_WEB_DIR || "/app/dist_injected";
-const TAG = "soundboard-patch-8";
+const TAG = "soundboard-patch-9";
 const MARK = "__stoatSoundboardPatch";
 const BOT_ID = process.env.SOUNDBOARD_BOT_USER_ID || "01M8HHWR1FNAY1REAYEHNFRXK6";
 
@@ -159,13 +159,13 @@ const SNIPPET = String.raw`(() => {
 		'<style>' + STYLE + '</style>' +
 		'<div class="wrap">' +
 		'<div class="panel" hidden>' +
-		'<div class="head"><span class="title">Саундборд</span><span class="ver">v8</span><span class="spacer"></span>' +
+		'<div class="head"><span class="title">Саундборд</span><span class="ver">v9</span><span class="spacer"></span>' +
 		'<button class="icon edit" title="Редактировать звуки">✎</button>' +
 		'<button class="icon up" title="Добавить звук">＋</button>' +
 		'<button class="icon refresh" title="Обновить">↻</button>' +
 		'<button class="icon close" title="Закрыть">✕</button></div>' +
 		'<div class="master"><span class="master-label">Общая громкость</span>' +
-		'<input class="master-vol" type="range" min="50" max="150" step="5" value="100">' +
+		'<input class="master-vol" type="range" min="0" max="100" step="5" value="100">' +
 		'<output class="master-out">100%</output></div>' +
 		'<div class="note"></div>' +
 		'<div class="grid"></div>' +
@@ -178,7 +178,7 @@ const SNIPPET = String.raw`(() => {
 		'<label>Смайлик<div class="emoji-row"><input class="m-emoji" maxlength="16" placeholder="🔊"><button class="m-emoji-pick" type="button" title="Выбрать смайлик">🙂</button></div></label>' +
 		'<div class="emoji-pop" hidden></div>' +
 		'<div class="vol"><span>Громкость</span><output class="m-vol-out">100%</output></div>' +
-		'<input class="m-vol" type="range" min="50" max="150" step="5" value="100">' +
+		'<input class="m-vol" type="range" min="0" max="100" step="5" value="100">' +
 		'<div class="modal-actions">' +
 		'<button class="m-delete" type="button">Удалить</button>' +
 		'<button class="m-preview" type="button">▶ Прослушать</button>' +
@@ -422,7 +422,7 @@ const SNIPPET = String.raw`(() => {
 		els.modalTitle.textContent = sound.group === 'builtin' ? 'Встроенный звук' : 'Свой звук';
 		els.mName.value = sound.name || '';
 		els.mEmoji.value = sound.emoji || '';
-		els.mVol.value = String(sound.volume || 100);
+		els.mVol.value = String(typeof sound.volume === 'number' ? sound.volume : 100);
 		renderVolume();
 		els.mDelete.hidden = false;
 		els.mDelete.textContent = 'Удалить';

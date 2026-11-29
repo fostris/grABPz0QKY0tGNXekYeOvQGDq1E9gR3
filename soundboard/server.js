@@ -43,10 +43,11 @@ const TARGET_RMS_DB = Number(process.env.TARGET_RMS_DB || -20);
 const TARGET_PEAK_DB = -1.5;
 const MAX_GAIN_DB = 30;
 
-// Per-sound volume, in percent of the normalised level. 100% keeps the
-// automatic loudness matching; the slider in the editor changes it.
-const MIN_VOLUME = 50;
-const MAX_VOLUME = 150;
+// Per-sound and shared volume, in percent of the normalised level: 0 is
+// silence, 100 keeps the automatic loudness matching. Above 100 is not
+// offered, so the converted peak can never pass the ceiling.
+const MIN_VOLUME = 0;
+const MAX_VOLUME = 100;
 const DEFAULT_VOLUME = 100;
 
 const AUDIO_EXT = new Set([
@@ -709,13 +710,14 @@ async function toPcm(sound) {
       ))
       : 0;
     // The two sliders are relative to that matched level: the per-sound one in
-    // meta.json and the shared one in settings.json. A boost can push peaks
-    // above the ceiling, so a look-ahead limiter catches them; a cut just
-    // attenuates.
-    const volumeGain = 20 * Math.log10((sound.volume / 100) * (master / 100));
-    const gain = normaliseGain + volumeGain;
-    const boosted = sound.volume * master > 10000;
-    const chain = `volume=${gain.toFixed(2)}dB${boosted ? ',alimiter=limit=0.8414:level=0' : ''}`;
+    // meta.json and the shared one in settings.json. Both are capped at 100 %,
+    // so nothing can be pushed above the -1.5 dBFS ceiling; 0 produces real
+    // silence. The limiter stays only as a safety net if the range grows.
+    const factor = (sound.volume / 100) * (master / 100);
+    const gain = factor > 0 ? normaliseGain + 20 * Math.log10(factor) : 0;
+    const chain = factor <= 0
+      ? 'volume=0'
+      : `volume=${gain.toFixed(2)}dB${factor > 1 ? ',alimiter=limit=0.8414:level=0' : ''}`;
     const filters = ['-af', chain];
 
     await new Promise((resolve, reject) => {
@@ -743,7 +745,8 @@ async function toPcm(sound) {
       });
     });
     await fsp.rename(tmp, out);
-    log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, volume ${sound.volume}% x ${master}%, gain ${gain >= 0 ? '+' : ''}${gain.toFixed(1)} dB)`);
+    const level = factor <= 0 ? '-inf' : `${gain >= 0 ? '+' : ''}${gain.toFixed(1)}`;
+    log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, volume ${sound.volume}% x ${master}%, gain ${level} dB)`);
     return out;
   })();
 

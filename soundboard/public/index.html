@@ -35,7 +35,7 @@
       <input type="file" id="file" accept="audio/*,.ogg,.oga,.mp3,.wav,.flac,.m4a,.opus,.aac,.webm" hidden>
       <div class="master-row">
         <label for="masterVolume">Общая громкость</label>
-        <input id="masterVolume" type="range" min="50" max="150" step="5" value="100">
+        <input id="masterVolume" type="range" min="0" max="100" step="5" value="100">
         <output id="masterVolumeOut">100%</output>
         <span class="master-note">сразу для всех звуков</span>
       </div>
@@ -68,7 +68,7 @@
       <label>Смайлик<input id="mEmoji" maxlength="8" placeholder="🔊"></label>
       <label class="volume">
         <span class="volume-head">Громкость <output id="mVolumeOut">100%</output></span>
-        <input id="mVolume" type="range" min="50" max="150" step="5" value="100">
+        <input id="mVolume" type="range" min="0" max="100" step="5" value="100">
       </label>
       <div class="modal-actions">
         <button id="mDelete" class="danger" type="button">Удалить</button>

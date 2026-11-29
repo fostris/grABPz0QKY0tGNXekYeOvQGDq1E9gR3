@@ -524,7 +524,7 @@ function openEditor(sound) {
   el.modalTitle.textContent = sound.group === 'builtin' ? 'Встроенный звук' : 'Свой звук';
   el.mName.value = sound.name || '';
   el.mEmoji.value = sound.emoji || '';
-  el.mVolume.value = String(sound.volume || 100);
+  el.mVolume.value = String(Number.isFinite(sound.volume) ? sound.volume : 100);
   renderVolume();
   el.mDelete.hidden = false;
   el.mDelete.textContent = 'Удалить';
