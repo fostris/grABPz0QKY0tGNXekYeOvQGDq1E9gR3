@@ -1,0 +1,141 @@
+# Эксплуатация
+
+> Ежедневные команды, обновления, бэкапы, сертификаты, приглашения и диагностика.
+> Навигация: [README](../README.md).
+
+## Ежедневные команды
+
+Все команды выполняются из корня проекта (`~/stoat`):
+
+```bash
+docker compose ps                      # состояние контейнеров
+docker compose logs --tail=50 web      # логи сервиса
+docker compose up -d                   # поднять/обновить стек
+docker compose up -d --build soundboard
+docker compose restart caddy livekit
+```
+
+Проверка снаружи:
+
+```bash
+curl -s https://mystoat53382472.duckdns.org/api/ -o /dev/null -w '%{http_code}\n'
+curl -s https://mystoat53382472.duckdns.org/soundboard/api/health
+```
+
+## Обновление
+
+1. `git pull` (или скопировать изменённые файлы на Mac).
+2. Если менялись `compose.yml`, `Caddyfile` или Dockerfile — `docker compose up -d --build`.
+3. Если менялись патчи в `web/` — `docker compose up -d --force-recreate web`.
+4. Проверить `docker compose ps` и логи.
+
+Перед обновлением полезно сделать бэкап (см. ниже).
+
+## Бэкапы
+
+Экспорт устроен для переноса с Windows (WSL), но формат тот же: пять
+`*-<STAMP>.tgz` (config, db, minio, rabbit, certs). Команды:
+
+```bash
+scripts/backup/export.sh                 # на старой машине/WSL, печатает STAMP
+# положить пять tgz в корень проекта на Mac, затем:
+scripts/backup/import.sh 20261128-0030
+```
+
+Для регулярного бэкапа без остановки стека достаточно:
+
+```bash
+docker compose exec -T database mongodump --archive --gzip > backup/db-$(date +%F).gz
+tar czf backup/config-$(date +%F).tgz Revolt.toml secrets.env .env .env.web stoat.json assets acme
+```
+
+Каталог `backup/` в git не попадает.
+
+## Сертификат
+
+Продление — `scripts/certs/renew-cert.sh`, запускается launchd раз в сутки в
+04:15 (plist: `scripts/setup/org.stoat.certbot.plist`). Переустановить задание:
+
+```bash
+scripts/setup/setup-renew.sh
+```
+
+Проверка: `launchctl list | grep stoat`, даты сертификата:
+
+```bash
+openssl x509 -in certs/live/mystoat53382472.duckdns.org/fullchain.pem -noout -dates
+```
+
+## Приглашения
+
+В `Revolt.toml`:
+
+```toml
+[api.registration]
+invite_only = true
+```
+
+Поэтому новый аккаунт без кода не создать. Код — документ в `account_invites`;
+API помечает его `used = true` и записывает `claimed_by`, то есть код
+одноразовый.
+
+Создать код:
+
+```bash
+cd ~/stoat
+docker compose exec -T database mongosh --quiet revolt \
+  --eval 'db.account_invites.insertOne({_id: "код-приглашения", used: false, claimed_by: null})'
+```
+
+Посмотреть все коды и их состояние:
+
+```bash
+docker compose exec -T database mongosh --quiet revolt \
+  --eval 'db.account_invites.find().toArray().forEach(d => print(d._id + "  used=" + d.used))'
+```
+
+Удалить неиспользованный код (например, если человек не пришёл):
+
+```bash
+docker compose exec -T database mongosh --quiet revolt \
+  --eval 'db.account_invites.deleteOne({_id: "код-приглашения"})'
+```
+
+`scripts/invites/make-invites.sh` создаёт пачку кодов и печатает их списком.
+8 кодов выданы 28.11.2026 — актуальный список в `stoat-share/invites.txt`
+на рабочем ПК.
+
+Captcha в конфиге не настроена, поэтому друзьям достаточно кода. Пароль
+проверяется на «популярность»: `12345678` и подобные API отклонит с ошибкой
+`CompromisedPassword`.
+
+---
+
+## Уборка после переезда
+
+* `rabbitmq` (остаток мёртвого `spacebar-stack`) остановлен, `restart=no`.
+  `caddy`, `jarvis_twin_bot`, `warehouse_bot` уже были в `Exited`.
+* Служебные порты, которые торчали в локальную сеть, перевешены на
+  `127.0.0.1`: redis `6379`, mongo `27017`, kali VNC `5901`, kali OpenVPN
+  `1194/udp`. Контейнеры пересозданы вручную (`scripts/diag/cleanup-ports.sh`), данные
+  лежат в томах `pentest-copilot_redis-data` / `pentest-copilot_mongodb-data`,
+  а слой самого `kali` занимает 16 КБ, так что пересоздание ничего не теряет.
+  Old-конфиги сохранены в `backup/containers-<дата>/*.json`.
+* Kali по-прежнему слушает LAN на `4200` (ttyd/веб) и `9020`, а `4242`
+  проброшен на `22`. Закрыть при желании: пересоздать с
+  `-p 127.0.0.1:4200:4200 -p 127.0.0.1:9020:9020 -p 127.0.0.1:4242:22`.
+
+## Скрипты
+
+| Папка | Назначение |
+|---|---|
+| `scripts/setup/` | подготовка Mac, launchd-задание продления сертификата |
+| `scripts/deploy/` | запуск compose, revcord, зеркала образов |
+| `scripts/backup/` | экспорт и импорт данных |
+| `scripts/certs/` | сертификаты, Caddyfile |
+| `scripts/checks/` | проверки после установки и перезагрузки |
+| `scripts/diag/` | разовая диагностика (исторические скрипты) |
+| `scripts/invites/` | создание и просмотр инвайт-кодов |
+
+Все скрипты сами переходят в корень проекта, поэтому запускать их можно из
+любого каталога.

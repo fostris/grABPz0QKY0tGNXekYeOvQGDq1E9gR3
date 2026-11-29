@@ -1,5 +1,10 @@
 # Secrets and runtime configuration
 .env
+.env.*
+!.env.example
+!.env.*.example
+Revolt.toml
+stoat.json
 *.env
 !*.env.example
 livekit.yml

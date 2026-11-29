@@ -1,0 +1,36 @@
+# Copy to Revolt.toml in the project root and replace every stoat.example.com
+# with your own domain.
+#
+# All secrets are stored in secrets.env
+# Any configuration added to this file will be overwritten by generate_config on run; however,
+# the script will back up your old configuration so you can copy over your old configuration
+# values if needed.
+[hosts]
+app = "https://stoat.example.com"
+api = "https://stoat.example.com/api"
+events = "wss://stoat.example.com/ws"
+autumn = "https://stoat.example.com/autumn"
+january = "https://stoat.example.com/january"
+gifbox = "https://stoat.example.com/gifbox"
+
+[features]
+assets = "https://stoat.example.com/stoat-assets"
+
+[hosts.livekit]
+worldwide = "wss://stoat.example.com/livekit"
+
+[api.livekit.nodes.worldwide]
+url = "http://livekit:7880"
+lat = 0.0
+lon = 0.0
+
+[features.limits.new_user]
+video_resolution = [1920, 1080]
+video_aspect_ratio = [0.3, 10]
+
+[features.limits.default]
+video_resolution = [1920, 1080]
+video_aspect_ratio = [0.3, 10]
+
+[api.registration]
+invite_only = true
