@@ -8,10 +8,15 @@ docker compose ps --format '{{.Name}}  {{.Status}}'
 
 echo
 echo '--- local https check'
-curl -sk -m 15 -H 'Host: mystoat53382472.duckdns.org' https://127.0.0.1/api/ -o /tmp/api.json -w 'api=%{http_code}\n'
+# -H 'Host: ...' is not enough for HTTPS: Caddy needs the real SNI, so pin the
+# domain to loopback with --resolve instead of connecting to https://127.0.0.1.
+D=$(sed -n 's/^STOAT_DOMAIN=//p' .env 2>/dev/null | head -1)
+D=${D:-mystoat53382472.duckdns.org}
+c() { curl -sk -m 15 --resolve "$D:443:127.0.0.1" "$@"; }
+c "https://$D/api/" -o /tmp/api.json -w 'api=%{http_code}\n'
 head -c 200 /tmp/api.json; echo
-curl -sk -m 15 -H 'Host: mystoat53382472.duckdns.org' https://127.0.0.1/.well-known/stoat -w '\nwellknown=%{http_code}\n'
-curl -sk -m 15 -o /dev/null -H 'Host: mystoat53382472.duckdns.org' https://127.0.0.1/ -w 'root=%{http_code}\n'
+c "https://$D/.well-known/stoat" -o /dev/null -w 'wellknown=%{http_code}\n'
+c "https://$D/" -o /dev/null -w 'root=%{http_code}\n'
 
 echo
 echo '--- caddy log'
