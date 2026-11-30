@@ -377,6 +377,19 @@ services:
         source: ./web/dfn
         target: /opt/dfn
         read_only: true
+      # Participant overlay for the desktop client. overlay-patch.js injects a
+      # small same-origin script that reads the voice roster from the gateway
+      # the client already has; the AviaClient build finds the extra
+      # `native.overlayPush` bridge and draws it in an always-on-top window.
+      # In a browser the script is inert. See docs/client.md.
+      - type: bind
+        source: ./web/overlay-patch.js
+        target: /opt/overlay-patch.js
+        read_only: true
+      - type: bind
+        source: ./web/overlay-client.js
+        target: /opt/overlay-client.js
+        read_only: true
     command:
       - /bin/sh
       - -c
@@ -387,6 +400,7 @@ services:
         node /opt/soundboard-patch.js
         node /opt/i18n-patch.js
         node /opt/dfn-patch.js
+        node /opt/overlay-patch.js
         exec ./node_modules/.bin/sirv dist_injected --port 5000 --single --host
 
   # Caching proxy for unicode emoji. The web build is patched to load them from
