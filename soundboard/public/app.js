@@ -138,7 +138,6 @@ async function saveMaster() {
     applySounds(data.sounds);
     applyMaster(data.masterVolume);
     renderMaster();
-    toast(`Общая громкость: ${data.masterVolume ?? volume}%`, 'ok');
   } catch (error) {
     if (error.status === 401) {
       showLogin();

@@ -105,5 +105,10 @@
 		}
 	}
 
+	# The client bundle keeps the build-time filename even after the web
+	# container patches it, so a heuristically cached copy can outlive a deploy.
+	# Make the browser revalidate the app shell and its assets every time.
+	header Cache-Control "no-cache"
+
 	reverse_proxy http://web:5000
 }

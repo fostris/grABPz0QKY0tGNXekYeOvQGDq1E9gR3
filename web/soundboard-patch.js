@@ -24,7 +24,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.SOUNDBOARD_WEB_DIR || "/app/dist_injected";
-const TAG = "soundboard-patch-9";
+const TAG = "soundboard-patch-13";
 const MARK = "__stoatSoundboardPatch";
 const BOT_ID = process.env.SOUNDBOARD_BOT_USER_ID || "01M8HHWR1FNAY1REAYEHNFRXK6";
 
@@ -159,7 +159,7 @@ const SNIPPET = String.raw`(() => {
 		'<style>' + STYLE + '</style>' +
 		'<div class="wrap">' +
 		'<div class="panel" hidden>' +
-		'<div class="head"><span class="title">Саундборд</span><span class="ver">v9</span><span class="spacer"></span>' +
+		'<div class="head"><span class="title">Саундборд</span><span class="ver">v13</span><span class="spacer"></span>' +
 		'<button class="icon edit" title="Редактировать звуки">✎</button>' +
 		'<button class="icon up" title="Добавить звук">＋</button>' +
 		'<button class="icon refresh" title="Обновить">↻</button>' +
@@ -265,7 +265,6 @@ const SNIPPET = String.raw`(() => {
 			if (data && data.sounds) applySounds(data.sounds);
 			if (data && typeof data.masterVolume === 'number') shown = data.masterVolume;
 			applyMaster(shown, true);
-			setStatus('Общая громкость: ' + shown + '%', 'ok');
 		}).catch(function (err) {
 			setStatus(err.status === 401 ? 'Войдите в Stoat заново' : (err.message || 'Не получилось'), 'err');
 		}).then(function () {
@@ -612,7 +611,8 @@ const SNIPPET = String.raw`(() => {
 		'.stoat-sb-speaking{outline-color:var(--md-sys-color-primary,#23a55a)!important}' +
 		'.stoat-sb-speaking-sm{outline:2px solid var(--md-sys-color-primary,#23a55a)!important;outline-offset:1px!important;border-radius:var(--borderRadius-circle,50%)!important}' +
 		'.stoat-sb-bot{opacity:0!important;pointer-events:none!important}' +
-		'.stoat-sb-bot-tile{outline-color:transparent!important}';
+		'.stoat-sb-bot-tile{outline-color:transparent!important}' +
+		'.stoat-sb-join{min-width:360px!important}';
 
 	function ensurePageStyle() {
 		if (!document.head || document.getElementById('stoat-sb-style')) return;
@@ -620,6 +620,42 @@ const SNIPPET = String.raw`(() => {
 		tag.id = 'stoat-sb-style';
 		tag.textContent = PAGE_CSS;
 		document.head.appendChild(tag);
+	}
+
+	// The client's "Присоединиться к голосовому каналу" card sits in a popover
+	// whose width is measured when it opens. Toggling the server member list
+	// leaves that box narrow, and the card's max-width:100% then squeezes it
+	// until the label wraps onto three lines. Tag it and keep the designed
+	// width, so the member list no longer affects it.
+	function fixJoinCard() {
+		var icons = document.getElementsByClassName('material-symbols-outlined');
+		for (var i = 0; i < icons.length; i += 1) {
+			if ((icons[i].textContent || '').trim() !== 'voice_chat') continue;
+			var row = icons[i].parentElement && icons[i].parentElement.parentElement;
+			if (row && row.classList && !row.classList.contains('stoat-sb-join')) {
+				row.classList.add('stoat-sb-join');
+			}
+		}
+	}
+
+	var joinCardTimer = null;
+	function scheduleJoinCardFix() {
+		if (joinCardTimer) return;
+		joinCardTimer = setTimeout(function () {
+			joinCardTimer = null;
+			fixJoinCard();
+		}, 300);
+	}
+
+	function watchJoinCard() {
+		fixJoinCard();
+		if (typeof MutationObserver !== 'function') return;
+		// The card is rendered on route changes, so look again whenever the view
+		// changes; the throttle keeps it to at most one small scan per 300 ms.
+		new MutationObserver(scheduleJoinCardFix).observe(document.body, {
+			childList: true,
+			subtree: true,
+		});
 	}
 
 	// The avatar is an <img> inside <svg><foreignObject>; the outline has to go
@@ -890,6 +926,8 @@ const SNIPPET = String.raw`(() => {
 		if (!els.modal.hidden) closeEditor();
 		else if (!els.panel.hidden) close();
 	});
+	document.addEventListener('pointerover', scheduleJoinCardFix, true);
+	document.addEventListener('click', scheduleJoinCardFix, true);
 
 	function mount() {
 		if (!document.body) {
@@ -898,6 +936,7 @@ const SNIPPET = String.raw`(() => {
 		}
 		if (!document.getElementById('stoat-soundboard')) document.body.appendChild(host);
 		ensurePageStyle();
+		watchJoinCard();
 		connectEvents();
 	}
 
@@ -978,21 +1017,47 @@ if (!roomAnchorSeen) {
 }
 
 const swFile = path.join(DIR, "serviceWorker.js");
+const htmlFile = path.join(DIR, "index.html");
 
 if (changed.length === 0) {
   console.log("soundboard patch: bundles already patched, nothing to do");
 } else {
+  // A patched bundle keeps its build-time filename, so after a deploy the
+  // browser (or the service worker) can still hand out the previous copy from
+  // its cache. Put the patch tag in the entry script URL and in the service
+  // worker's precache list, so every TAG is a URL the cache has never seen.
+  let html = fs.readFileSync(htmlFile, "utf8");
+  let htmlChanged = false;
+
   let sw = fs.readFileSync(swFile, "utf8");
   let bumped = 0;
 
   for (const name of changed) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const refRe = new RegExp(`(src|href)="([./]*assets/${escaped})(\\?[^"]*)?"`, "g");
+
+    html = html.replace(refRe, (_m, attr, url) => {
+      htmlChanged = true;
+      return `${attr}="${url}?v=${TAG}"`;
+    });
+
     sw = sw.replace(
-      new RegExp(`"revision":(null|"[^"]*"),("url":"assets/${escaped}")`, "g"),
-      (_m, _rev, urlEntry) => {
+      new RegExp(`"revision":(null|"[^"]*"),"url":"assets/${escaped}(\\?[^"]*)?"`, "g"),
+      (_m, _rev) => {
         bumped += 1;
-        return `"revision":"${TAG}",${urlEntry}`;
+        return `"revision":"${TAG}","url":"assets/${name}?v=${TAG}"`;
       },
+    );
+  }
+
+  if (htmlChanged) {
+    fs.writeFileSync(htmlFile, html);
+    // The app shell now points at a different entry URL, so its own precache
+    // entry has to be refreshed as well; otherwise the service worker would
+    // keep serving the previous HTML.
+    sw = sw.replace(
+      /"revision":(null|"[^"]*"),"url":"index\.html"/g,
+      `"revision":"${TAG}","url":"index.html"`,
     );
   }
 
