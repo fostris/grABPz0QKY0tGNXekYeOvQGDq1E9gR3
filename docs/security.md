@@ -80,7 +80,7 @@
 | 5 | `/emoji/*` — прокси в чужой CDN по любому пути | средний | **исправлен 30.11.2026** |
 | 6 | Пароли БД/Rabbit/MinIO, права на конфиги | средний | открыт |
 | 7 | Бэкапов базы нет | средний | открыт |
-| 8 | Гигиена: firewall, обновления, Ollama, LiveKit, логи | низкий | частично: ротация логов включится после перезапуска, остальное открыто |
+| 8 | Гигиена: firewall, обновления, Ollama, LiveKit, логи | низкий | частично: логи с ротацией, остальное открыто |
 
 ### 1. SSH роутера смотрит в интернет
 
@@ -431,10 +431,8 @@ age -d -i ~/.age/key.txt "backup/db-$STAMP.gz.age" | gzip -dc | head -c 32 | xxd
 * **LiveKit v1.9.14** при актуальной ветке v1.13.x. Обновлять вместе с
   `livekit.yml` и перезапуском `soundboard` (он читает те же ключи).
 * **Ротация логов** добавлена в `compose.yml` для всех сервисов
-  (`10m` × 3 файла). Применилась 30.11.2026 к пересозданным контейнерам;
-  у `database`, `redis`, `rabbit`, `livekit`, `voice-ingress` и `revcord`
-  она включится после их перезапуска (пакет A, последний шаг). До этого
-  `docker system df` будет показывать рост.
+  (`10m` × 3 файла) и применена 30.11.2026 ко всем 18 контейнерам. Следить,
+  чтобы `docker system df` не рос за счёт старых контейнеров и образов.
 * **Образы закреплены не все**: Caddy — `docker.io/caddy:2.11.9`; `nginx:alpine`,
   `mongo:8`, `rabbitmq:4`, `valkey/valkey:9-alpine`, `pgsty/silo` пока по
   плавающим тегам. `docker compose pull` может незаметно принести мажорное
@@ -469,10 +467,12 @@ age -d -i ~/.age/key.txt "backup/db-$STAMP.gz.age" | gzip -dc | head -c 32 | xxd
 - [x] убрать `--cors` у `sirv`
 - [x] закрепить Caddy: `docker.io/caddy:2.11.9` вместо `latest`
 - [x] проверить: эмодзи, саундборд (панель, поток, превью), вход в веб-клиент
-- [ ] перезапустить `database`, `redis`, `rabbit`, `livekit`, `voice-ingress`,
-      `revcord`, чтобы ротация логов и `no-new-privileges` применились и к ним
-      (нужно короткое окно: перезапуск LiveKit обрывает активные звонки)
+- [x] перезапустить `database`, `redis`, `rabbit`, `livekit`, `voice-ingress`,
+      `revcord` — выполнено 30.11.2026, активных звонков не было; после
+      пересоздания `rabbit` отдельно пересоздан `events` (иначе он сыпет
+      `InvalidChannelState` и события не доходят до клиентов)
 - [ ] проверить звонок и демонстрацию экрана после `Permissions-Policy`
+      (пользователь проверит вручную)
 
 Замечание по деплою: Caddy резолвит адреса апстримов при старте
 (`api:14702`, `web:5000`, …). Если пересоздать контейнер сервиса, Caddy
@@ -576,4 +576,4 @@ softwareupdate -l
 | Дата | Что сделано | Изменения в стеке |
 |---|---|---|
 | 2026-11-30 | внешнее сканирование, аудит хоста, контейнеров, конфигов, саундборда, веб-клиента; этот документ | нет, только чтение |
-| 2026-11-30 | пакет A: защита саундборда (лимиты, семафор, квота, авторизация, тикет SSE, blob-превью, XSS), заголовки Caddy (HSTS, CSP Report-Only, `Permissions-Policy`), SVG-only `emoji-cache`, `no-new-privileges`/`cap_drop`/`read_only`/лимиты/ротация логов в `compose.yml`, Caddy закреплён на 2.11.9 | пересозданы `soundboard`, `web`, `caddy`, `emoji-cache` и stateless-сервисы; база, Redis, RabbitMQ, LiveKit, `voice-ingress`, `revcord` ждут окна перезапуска |
+| 2026-11-30 | пакет A: защита саундборда (лимиты, семафор, квота, авторизация, тикет SSE, blob-превью, XSS), заголовки Caddy (HSTS, CSP Report-Only, `Permissions-Policy`), SVG-only `emoji-cache`, `no-new-privileges`/`cap_drop`/`read_only`/лимиты/ротация логов в `compose.yml`, Caddy закреплён на 2.11.9 | пересозданы все 18 сервисов (включая `database`, `redis`, `rabbit`, `livekit`, `voice-ingress`, `revcord`); после `rabbit` пересоздан `events` |

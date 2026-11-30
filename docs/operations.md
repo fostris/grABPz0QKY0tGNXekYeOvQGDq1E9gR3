@@ -47,6 +47,16 @@ docker compose up -d --no-deps --force-recreate caddy
 будет перезапущен. Для правки только `Caddyfile` достаточно
 `docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile`.
 
+Отдельно про RabbitMQ: после пересоздания `rabbit` долгоживущие соединения
+`api`, `events` и `autumn` остаются «висящими», и `events` начинает сыпать
+`InvalidChannelState(Error, "basic.publish")` — события перестают доходить до
+клиентов. После `rabbit` пересоздайте и эти сервисы:
+
+```bash
+docker compose up -d --no-deps --force-recreate api events autumn
+docker compose up -d --no-deps --force-recreate caddy
+```
+
 ## Бэкапы
 
 Экспорт устроен для переноса с Windows (WSL), но формат тот же: пять
