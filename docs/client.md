@@ -42,6 +42,28 @@ Squirrel (`%LOCALAPPDATA%\Stoat\stoat-desktop.exe`), поэтому обновл
 `SyntaxError: Unexpected token '?' ... is not valid JSON` и показывает окно
 «A JavaScript error occurred in the main process».
 
+### AviaClient
+
+AviaClient — это та же десктопная сборка (форк Stoat Desktop, Electron), просто
+распакованная в `Desktop\AviaClient-win32-x64` и запускаемая своим `.cmd`:
+
+```
+aviaclient-desktop.exe --force-server=https://mystoat53382472.duckdns.org
+```
+
+Своего веб-клиента у неё нет: окно — это Chromium, который открывает наш домен.
+Поэтому все патчи (`emoji-patch`, `status-patch`, `soundboard-patch`) приезжают
+в неё ровно так же, как в браузер, и отдельной сборки под AviaClient не нужно.
+
+- профиль и кеш лежат в `%APPDATA%\aviaclient-desktop` (там же service worker);
+- проверка: в заголовке панели саундборда видна версия патча (сейчас `v13`), в
+  консоли `window.__stoatSoundboardPatch === true`;
+- обновление: **полностью выйти** и запустить снова. В `config.json` стоит
+  `"minimiseToTray": true`, поэтому закрытие окна лишь сворачивает приложение в
+  трей и ничего не обновляет — выходить нужно через меню значка в трее. С
+  версии `v13` новый `TAG` скачивается сам (см. `docs/soundboard.md`), жёсткая
+  чистка кеша не нужна.
+
 ---
 
 ## Эмодзи (обход нерабочего CDN)
