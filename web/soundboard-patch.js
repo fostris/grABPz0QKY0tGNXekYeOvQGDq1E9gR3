@@ -24,7 +24,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.SOUNDBOARD_WEB_DIR || "/app/dist_injected";
-const TAG = "soundboard-patch-13";
+const TAG = "soundboard-patch-14";
 const MARK = "__stoatSoundboardPatch";
 const BOT_ID = process.env.SOUNDBOARD_BOT_USER_ID || "01M8HHWR1FNAY1REAYEHNFRXK6";
 
@@ -159,7 +159,7 @@ const SNIPPET = String.raw`(() => {
 		'<style>' + STYLE + '</style>' +
 		'<div class="wrap">' +
 		'<div class="panel" hidden>' +
-		'<div class="head"><span class="title">Саундборд</span><span class="ver">v13</span><span class="spacer"></span>' +
+		'<div class="head"><span class="title">Саундборд</span><span class="ver">v14</span><span class="spacer"></span>' +
 		'<button class="icon edit" title="Редактировать звуки">✎</button>' +
 		'<button class="icon up" title="Добавить звук">＋</button>' +
 		'<button class="icon refresh" title="Обновить">↻</button>' +
@@ -612,7 +612,7 @@ const SNIPPET = String.raw`(() => {
 		'.stoat-sb-speaking-sm{outline:2px solid var(--md-sys-color-primary,#23a55a)!important;outline-offset:1px!important;border-radius:var(--borderRadius-circle,50%)!important}' +
 		'.stoat-sb-bot{opacity:0!important;pointer-events:none!important}' +
 		'.stoat-sb-bot-tile{outline-color:transparent!important}' +
-		'.stoat-sb-join{min-width:360px!important}';
+		'.stoat-sb-join{min-width:min(360px,100%)!important;max-width:100%!important}';
 
 	function ensurePageStyle() {
 		if (!document.head || document.getElementById('stoat-sb-style')) return;
@@ -626,7 +626,12 @@ const SNIPPET = String.raw`(() => {
 	// whose width is measured when it opens. Toggling the server member list
 	// leaves that box narrow, and the card's max-width:100% then squeezes it
 	// until the label wraps onto three lines. Tag it and keep the designed
-	// width, so the member list no longer affects it.
+	// width while it fits, so the member list no longer affects it; on a very
+	// narrow chat column the card shrinks with its popover instead of spilling
+	// across the member list.
+	// (A third-party Avia plugin that widens the member list to the whole row
+	// can still collapse the chat to a few pixels; the card then shrinks with
+	// it, and that plugin has to be turned off to get the layout back.)
 	function fixJoinCard() {
 		var icons = document.getElementsByClassName('material-symbols-outlined');
 		for (var i = 0; i < icons.length; i += 1) {
