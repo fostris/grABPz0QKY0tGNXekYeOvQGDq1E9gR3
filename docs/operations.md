@@ -31,6 +31,22 @@ curl -s https://mystoat53382472.duckdns.org/soundboard/api/health
 
 Перед обновлением полезно сделать бэкап (см. ниже).
 
+### Пересоздание отдельного сервиса
+
+`docker compose up -d --no-deps --force-recreate <сервис>` даёт контейнеру
+новый IP. **Caddy резолвит адреса апстримов один раз при старте**
+(`api:14702`, `web:5000`, …), поэтому после любого пересоздания сервиса,
+который он проксирует, нужно пересоздать и Caddy:
+
+```bash
+docker compose up -d --no-deps --force-recreate api events autumn
+docker compose up -d --no-deps --force-recreate caddy
+```
+
+Иначе запросы к пересозданному сервису висят до таймаута, пока Caddy не
+будет перезапущен. Для правки только `Caddyfile` достаточно
+`docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile`.
+
 ## Бэкапы
 
 Экспорт устроен для переноса с Windows (WSL), но формат тот же: пять

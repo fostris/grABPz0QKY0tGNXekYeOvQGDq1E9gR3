@@ -150,12 +150,17 @@ async function saveMaster() {
 }
 
 let previewAudio = null;
+let previewObjectUrl = '';
 
 function stopPreview() {
   if (previewAudio) {
     previewAudio.pause();
     previewAudio.src = '';
     previewAudio = null;
+  }
+  if (previewObjectUrl) {
+    URL.revokeObjectURL(previewObjectUrl);
+    previewObjectUrl = '';
   }
   el.mPreview.textContent = '▶ Прослушать';
 }
@@ -168,14 +173,39 @@ async function previewSound() {
   el.mPreview.disabled = true;
   el.mPreview.textContent = 'Загружаю…';
   try {
-    const audio = new Audio(`${BASE}/api/preview?id=${encodeURIComponent(sound.id)}&volume=${volumeValue()}`);
+    // The endpoint needs the session token and <audio src> cannot send a
+    // header, so fetch the clip and play it from a blob URL.
+    const response = await fetch(
+      `${BASE}/api/preview?id=${encodeURIComponent(sound.id)}&volume=${volumeValue()}`,
+      { headers: { 'X-Session-Token': token } },
+    );
+    if (!response.ok) {
+      let message = `Ошибка ${response.status}`;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch {
+        // the body was not JSON
+      }
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
+    }
+
+    const blob = await response.blob();
+    previewObjectUrl = URL.createObjectURL(blob);
+    const audio = new Audio(previewObjectUrl);
     previewAudio = audio;
     audio.addEventListener('ended', stopPreview, { once: true });
     await audio.play();
     el.mPreview.textContent = '■ Остановить';
-  } catch {
+  } catch (error) {
     stopPreview();
-    toast('Не удалось прослушать звук', 'err');
+    if (error.status === 401) {
+      showLogin();
+      return;
+    }
+    toast(error.message || 'Не удалось прослушать звук', 'err');
   } finally {
     el.mPreview.disabled = false;
   }
@@ -417,7 +447,7 @@ function renderStatus() {
 
 async function pollStatus() {
   try {
-    state.lastStatus = await api('/api/status');
+    state.lastStatus = await api('/api/status', { auth: true });
   } catch {
     state.lastStatus = null;
   }
@@ -437,11 +467,42 @@ async function pollVoice() {
   }
 }
 
-function connectEvents() {
-  if (!('EventSource' in window)) return;
-  if (state.events) state.events.close();
+let eventsRetry = null;
 
-  const events = new EventSource(`${BASE}/api/events`);
+function closeEvents() {
+  if (state.events) {
+    state.events.close();
+    state.events = null;
+  }
+}
+
+function scheduleEventsReconnect() {
+  if (eventsRetry) return;
+  eventsRetry = setTimeout(() => {
+    eventsRetry = null;
+    connectEvents();
+  }, 5000);
+}
+
+async function connectEvents() {
+  closeEvents();
+  if (!('EventSource' in window) || !token) return;
+
+  // EventSource cannot send headers, so the server hands out a short-lived
+  // ticket and the stream itself carries no session token.
+  let ticket = '';
+  try {
+    ({ ticket } = await api('/api/events/ticket', { auth: true }));
+  } catch {
+    scheduleEventsReconnect();
+    return;
+  }
+  if (!ticket) {
+    scheduleEventsReconnect();
+    return;
+  }
+
+  const events = new EventSource(`${BASE}/api/events?ticket=${encodeURIComponent(ticket)}`);
   state.events = events;
 
   events.addEventListener('sounds', (event) => {
@@ -464,6 +525,13 @@ function connectEvents() {
     } catch {
       // ignore malformed events
     }
+  });
+
+  // The ticket expires after two minutes, so a dropped stream must come back
+  // with a fresh one instead of letting EventSource re-use the old URL.
+  events.addEventListener('error', () => {
+    closeEvents();
+    scheduleEventsReconnect();
   });
 }
 
@@ -665,7 +733,10 @@ async function loadAll() {
       return;
     }
     toast(error.message, 'err');
-    el.sounds.innerHTML = `<div class="empty">Не удалось загрузить саундборд: ${error.message}</div>`;
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = `Не удалось загрузить саундборд: ${error.message}`;
+    el.sounds.replaceChildren(empty);
   }
 }
 

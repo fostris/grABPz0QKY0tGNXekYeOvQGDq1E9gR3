@@ -11,6 +11,26 @@
 	# unchanged, so no new ACME order is needed (and no rate limit is consumed).
 	tls /certs/live/mystoat53382472.duckdns.org/fullchain.pem /certs/live/mystoat53382472.duckdns.org/privkey.pem
 
+	# Security headers for every response on this site. HSTS keeps the browser
+	# on HTTPS for half a year; nosniff stops content-type guessing (the API is
+	# JSON, uploads are served by autumn with their own types); SAMEORIGIN
+	# blocks framing, which is safe here because the desktop client loads the
+	# app as a top-level BrowserWindow, not in an iframe. Permissions-Policy
+	# allows only the features the client really uses: microphone and camera
+	# for calls, display-capture for screen sharing. CSP is Report-Only: the
+	# runtime patches in web/ inject code, so violations are collected in the
+	# console first and the policy can be tightened once it stays quiet.
+	header {
+		Strict-Transport-Security "max-age=15552000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), payment=(), usb=(), microphone=(self), camera=(self), display-capture=(self)"
+		Cross-Origin-Opener-Policy "same-origin"
+		Content-Security-Policy-Report-Only "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: data: blob:; worker-src 'self' blob:; frame-src 'self'"
+		-Server
+	}
+
 	# certbot writes its HTTP-01 challenge files here (renew-cert.sh mounts
 	# ./acme at the same path inside the certbot container).
 	route /.well-known/acme-challenge/* {

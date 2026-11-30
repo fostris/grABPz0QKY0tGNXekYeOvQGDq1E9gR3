@@ -11,10 +11,22 @@ name: stoat
 #    port becomes a forward in Colima's user-mode network, 101 of them is
 #    needless work for a small server.
 
+# Every service writes JSON logs; without a limit they grow until the disk is
+# full (the host was already at 79 % when this was added). Three 10 MB files
+# per container is enough to debug a restart and costs a few hundred MB.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   database:
     image: docker.io/mongo:8
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - db:/data/db
     healthcheck:
@@ -27,10 +39,16 @@ services:
   redis:
     image: valkey/valkey:9-alpine
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   rabbit:
     image: docker.io/rabbitmq:4
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
     environment:
       RABBITMQ_DEFAULT_USER: rabbituser
       RABBITMQ_DEFAULT_PASS: rabbitpass
@@ -63,10 +81,33 @@ services:
           - banners.minio
           - emojis.minio
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   caddy:
-    image: docker.io/caddy
+    # Pinned instead of `latest`: this container terminates TLS for everything,
+    # and a silent upgrade on the next pull is exactly the kind of change that
+    # should be deliberate.
+    image: docker.io/caddy:2.11.9
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    # Caddy runs as root in the official image. cap_drop alone would break
+    # binding :80/:443 and writing to the bind-mounted ./data dirs, which are
+    # owned by the Mac user (501), so keep exactly those two capabilities.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - DAC_OVERRIDE
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 256M
+          pids: 256
     env_file: .env.web
     environment:
       - GODEBUG=http2client=0
@@ -101,6 +142,9 @@ services:
         source: ./Revolt.toml
         target: /Revolt.toml
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   events:
     image: ghcr.io/stoatchat/events:v0.16.5
@@ -115,6 +159,9 @@ services:
         source: ./Revolt.toml
         target: /Revolt.toml
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   autumn:
     image: ghcr.io/stoatchat/file-server:v0.16.5
@@ -129,6 +176,9 @@ services:
         source: ./Revolt.toml
         target: /Revolt.toml
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   january:
     image: ghcr.io/stoatchat/proxy:v0.16.5
@@ -138,6 +188,9 @@ services:
         source: ./Revolt.toml
         target: /Revolt.toml
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   gifbox:
     image: ghcr.io/stoatchat/gifbox:v0.16.5
@@ -147,6 +200,9 @@ services:
         source: ./Revolt.toml
         target: /Revolt.toml
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   crond:
     image: ghcr.io/stoatchat/crond:v0.16.5
@@ -161,6 +217,9 @@ services:
         source: ./Revolt.toml
         target: /Revolt.toml
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   pushd:
     image: ghcr.io/stoatchat/pushd:v0.16.5
@@ -177,11 +236,17 @@ services:
         source: ./Revolt.toml
         target: /Revolt.toml
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
 
   voice-ingress:
     image: ghcr.io/stoatchat/voice-ingress:v0.16.5
     env_file: secrets.env
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       database:
         condition: service_healthy
@@ -204,6 +269,9 @@ services:
       - "3478:3478/udp"
       - "51000-51020:51000-51020/udp"
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - type: bind
         source: ./livekit.yml
@@ -212,6 +280,9 @@ services:
 
   createbuckets:
     image: docker.io/pgsty/mc
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       - minio
     entrypoint: >
@@ -227,6 +298,20 @@ services:
   web:
     image: ghcr.io/stoatchat/for-web:7e46da7
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    # A static file server needs no capabilities at all; the patch scripts
+    # write only into dist_injected, which is owned by the same user the image
+    # runs as.
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 256M
+          pids: 256
     env_file: .env.web
     environment:
       # The in-client soundboard patch hides this user from the call's
@@ -285,7 +370,7 @@ services:
         node /opt/status-patch.js
         node /opt/soundboard-patch.js
         node /opt/i18n-patch.js
-        exec ./node_modules/.bin/sirv dist_injected --port 5000 --cors --single --host
+        exec ./node_modules/.bin/sirv dist_injected --port 5000 --single --host
 
   # Caching proxy for unicode emoji. The web build is patched to load them from
   # /emoji/... on our own domain; this service fetches each SVG from
@@ -294,18 +379,45 @@ services:
   emoji-cache:
     image: docker.io/nginx:alpine
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    # It only listens on :8080 and writes nginx temp files. A read-only root
+    # with tmpfs for the few paths nginx needs means nothing it downloads can
+    # persist anywhere except the /cache volume. The master starts as root and
+    # needs CHOWN to hand the temp/cache dirs to the nginx user, plus SETUID
+    # and SETGID to drop the workers to it; nothing else.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+    healthcheck:
+      # Without this the container looked healthy while every worker had died
+      # on a failed setgid, and requests just hung until they timed out.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:size=64m
+      - /var/run:size=1m
+      - /var/log/nginx:size=8m
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+          pids: 64
     volumes:
       - type: bind
         source: ./emoji-cache/nginx.conf
         target: /etc/nginx/nginx.conf
         read_only: true
       - emoji:/cache
-    # every chat message with emoji is a few more log lines; keep the history bounded
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "2"
 
   # Server-side soundboard: publishes audio to LiveKit without joining the
   # voice channel through the API (so the bot stays invisible). The page at
@@ -320,6 +432,26 @@ services:
     build:
       context: ./soundboard
     restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    # The service writes only to its two mounts: /sounds and /cache. Both are
+    # owned by the Mac user on the host, so DAC_OVERRIDE stays; everything
+    # else (NET_RAW, SETUID, ...) goes. The root filesystem is read-only, with
+    # a small /tmp for ffmpeg and friends.
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 768M
+          pids: 256
     env_file: soundboard.env
     environment:
       API_URL: http://api:14702
@@ -358,6 +490,9 @@ services:
     build:
       context: ./revcord
     restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
     env_file:
       - path: revcord.env
         required: false

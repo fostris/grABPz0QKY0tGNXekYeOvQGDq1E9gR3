@@ -8,7 +8,10 @@
 //   GET  /soundboard/api/config            sounds + defaults + master volume
 //   GET  /soundboard/api/channels  (auth)  channels the user may play into
 //   GET  /soundboard/api/voice     (auth)  channel the user is sitting in
-//   GET  /soundboard/api/events            SSE: live sound list updates
+//   GET  /soundboard/api/status    (auth)  which channels are playing
+//   GET  /soundboard/api/preview   (auth)  converted WAV for the editor
+//   GET  /soundboard/api/events/ticket (auth)  short-lived stream ticket
+//   GET  /soundboard/api/events?ticket=…   SSE: live sound list updates
 //   POST /soundboard/api/play      (auth)  { channelId, soundId }
 //   POST /soundboard/api/sounds    (auth)  raw file + X-Filename
 //   POST /soundboard/api/settings  (auth)  { volume }
@@ -24,7 +27,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.SOUNDBOARD_WEB_DIR || "/app/dist_injected";
-const TAG = "soundboard-patch-15";
+const TAG = "soundboard-patch-16";
 const MARK = "__stoatSoundboardPatch";
 const BOT_ID = process.env.SOUNDBOARD_BOT_USER_ID || "01M8HHWR1FNAY1REAYEHNFRXK6";
 
@@ -83,12 +86,18 @@ const SNIPPET = String.raw`(() => {
 			authToken = token;
 			authBlocked = false;
 			state.loaded = false;
+			closeEvents();
 		}
 		var visible = isAuthorized();
 		if (visible === authVisible) return;
 		authVisible = visible;
 		host.style.display = visible ? '' : 'none';
-		if (!visible) close();
+		if (!visible) {
+			closeEvents();
+			close();
+		} else {
+			connectEvents();
+		}
 	}
 
 	// A stored token can be expired while the client still shows its login
@@ -208,7 +217,7 @@ const SNIPPET = String.raw`(() => {
 		'<style>' + STYLE + '</style>' +
 		'<div class="wrap">' +
 		'<div class="panel" hidden>' +
-		'<div class="head"><span class="title">Саундборд</span><span class="ver">v15</span><span class="spacer"></span>' +
+		'<div class="head"><span class="title">Саундборд</span><span class="ver">v16</span><span class="spacer"></span>' +
 		'<button class="icon edit" title="Редактировать звуки">✎</button>' +
 		'<button class="icon up" title="Добавить звук">＋</button>' +
 		'<button class="icon refresh" title="Обновить">↻</button>' +
@@ -434,12 +443,17 @@ const SNIPPET = String.raw`(() => {
 	}
 
 	var previewAudio = null;
+	var previewUrl = '';
 
 	function stopPreview() {
 		if (previewAudio) {
 			previewAudio.pause();
 			previewAudio.src = '';
 			previewAudio = null;
+		}
+		if (previewUrl) {
+			URL.revokeObjectURL(previewUrl);
+			previewUrl = '';
 		}
 		els.mPreview.textContent = '▶ Прослушать';
 	}
@@ -450,14 +464,35 @@ const SNIPPET = String.raw`(() => {
 		stopPreview();
 		els.mPreview.disabled = true;
 		els.mPreview.textContent = 'Загружаю…';
-		var audio = new Audio(BASE + '/api/preview?id=' + encodeURIComponent(sound.id) + '&volume=' + volumeValue());
-		previewAudio = audio;
-		audio.addEventListener('ended', stopPreview, { once: true });
-		audio.play().then(function () {
-			els.mPreview.textContent = '■ Остановить';
-		}).catch(function () {
+		// The endpoint needs the session token and <audio src> cannot send a
+		// header, so fetch the clip and play it from a blob URL.
+		fetch(BASE + '/api/preview?id=' + encodeURIComponent(sound.id) + '&volume=' + volumeValue(), {
+			headers: { 'X-Session-Token': getToken() },
+		}).then(function (res) {
+			if (!res.ok) {
+				return res.json().catch(function () { return {}; }).then(function (data) {
+					var err = new Error((data && data.error) || ('Ошибка ' + res.status));
+					err.status = res.status;
+					throw err;
+				});
+			}
+			return res.blob();
+		}).then(function (blob) {
+			previewUrl = URL.createObjectURL(blob);
+			var audio = new Audio(previewUrl);
+			previewAudio = audio;
+			audio.addEventListener('ended', stopPreview, { once: true });
+			return audio.play().then(function () {
+				els.mPreview.textContent = '■ Остановить';
+			});
+		}).catch(function (err) {
 			stopPreview();
-			setStatus('Не удалось прослушать звук', 'err');
+			if (err && err.status === 401) {
+				authBlocked = true;
+				syncAuth();
+				return;
+			}
+			setStatus((err && err.message) || 'Не удалось прослушать звук', 'err');
 		}).then(function () {
 			els.mPreview.disabled = false;
 		});
@@ -877,35 +912,84 @@ const SNIPPET = String.raw`(() => {
 		}, 150);
 	}
 
+	var eventsRetry = null;
+	var eventsPending = false;
+
+	function closeEvents() {
+		if (state.events) {
+			state.events.close();
+			state.events = null;
+		}
+		if (eventsRetry) {
+			clearTimeout(eventsRetry);
+			eventsRetry = null;
+		}
+	}
+
+	function scheduleEventsReconnect() {
+		if (eventsRetry || !isAuthorized()) return;
+		eventsRetry = setTimeout(function () {
+			eventsRetry = null;
+			connectEvents();
+		}, 5000);
+	}
+
 	function connectEvents() {
-		if (state.events || !window.EventSource) return;
-		var events = new EventSource(BASE + '/api/events');
-		state.events = events;
-		events.addEventListener('sounds', function (event) {
-			try {
-				var data = JSON.parse(event.data);
-				if (!state.config || !data.sounds) return;
-				state.config.sounds = data.sounds;
-				if (state.loaded) renderSounds();
-			} catch (e) {}
-		});
-		events.addEventListener('settings', function (event) {
-			try {
-				var data = JSON.parse(event.data);
-				if (data && typeof data.masterVolume === 'number') applyMaster(data.masterVolume);
-			} catch (e) {}
-		});
-		events.addEventListener('play', function (event) {
-			try {
-				var data = JSON.parse(event.data);
-				if (!data || !data.channelId) return;
-				flashSpeaking(data.userId, data.durationMs, data.channelId);
-				ringRequester(data, data.durationMs);
-				if (state.voiceChannelId && data.channelId === state.voiceChannelId) {
-					var who = data.displayName || data.username || 'Кто-то';
-					setStatus('🔊 ' + who + ': ' + (data.emoji ? data.emoji + ' ' : '') + (data.name || 'звук'), 'ok');
-				}
-			} catch (e) {}
+		if (!window.EventSource || state.events || eventsPending) return;
+		if (!isAuthorized()) return;
+		eventsPending = true;
+		// EventSource cannot send headers, so the server issues a short-lived
+		// ticket and the stream URL carries no session token.
+		api('/api/events/ticket', { auth: true }).then(function (data) {
+			eventsPending = false;
+			if (!data || !data.ticket) {
+				scheduleEventsReconnect();
+				return;
+			}
+			if (!isAuthorized()) return;
+
+			var events = new EventSource(BASE + '/api/events?ticket=' + encodeURIComponent(data.ticket));
+			state.events = events;
+			events.addEventListener('sounds', function (event) {
+				try {
+					var data = JSON.parse(event.data);
+					if (!state.config || !data.sounds) return;
+					state.config.sounds = data.sounds;
+					if (state.loaded) renderSounds();
+				} catch (e) {}
+			});
+			events.addEventListener('settings', function (event) {
+				try {
+					var data = JSON.parse(event.data);
+					if (data && typeof data.masterVolume === 'number') applyMaster(data.masterVolume);
+				} catch (e) {}
+			});
+			events.addEventListener('play', function (event) {
+				try {
+					var data = JSON.parse(event.data);
+					if (!data || !data.channelId) return;
+					flashSpeaking(data.userId, data.durationMs, data.channelId);
+					ringRequester(data, data.durationMs);
+					if (state.voiceChannelId && data.channelId === state.voiceChannelId) {
+						var who = data.displayName || data.username || 'Кто-то';
+						setStatus('🔊 ' + who + ': ' + (data.emoji ? data.emoji + ' ' : '') + (data.name || 'звук'), 'ok');
+					}
+				} catch (e) {}
+			});
+			// The ticket expires after two minutes: a dropped stream reconnects
+			// with a fresh one instead of retrying the old URL forever.
+			events.addEventListener('error', function () {
+				closeEvents();
+				scheduleEventsReconnect();
+			});
+		}).catch(function (err) {
+			eventsPending = false;
+			if (err && err.status === 401) {
+				authBlocked = true;
+				syncAuth();
+				return;
+			}
+			scheduleEventsReconnect();
 		});
 	}
 

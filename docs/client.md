@@ -56,7 +56,7 @@ aviaclient-desktop.exe --force-server=https://mystoat53382472.duckdns.org
 в неё ровно так же, как в браузер, и отдельной сборки под AviaClient не нужно.
 
 - профиль и кеш лежат в `%APPDATA%\aviaclient-desktop` (там же service worker);
-- проверка: в заголовке панели саундборда видна версия патча (сейчас `v15`), в
+- проверка: в заголовке панели саундборда видна версия патча (сейчас `v16`), в
   консоли `window.__stoatSoundboardPatch === true`;
 - автообновление: лаунчер `Запустить AviaClient.cmd` перед стартом сверяет
   `client-version.txt` с последним релизом

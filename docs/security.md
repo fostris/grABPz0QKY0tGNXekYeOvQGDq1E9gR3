@@ -43,6 +43,22 @@
 * HTTP отвечает `308` на HTTPS, сертификат валиден;
 * API отдаёт `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN` и
   rate limit 20 запросов / 10 с;
+* Caddy добавляет на все ответы домена `Strict-Transport-Security`,
+  `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
+  `Permissions-Policy`, `Cross-Origin-Opener-Policy` и CSP в режиме
+  Report-Only; заголовок `Server` скрыт;
+* `caddy`, `web`, `soundboard`, `emoji-cache` работают с
+  `no-new-privileges` и урезанными capabilities; у `soundboard` и
+  `emoji-cache` корневая ФС только для чтения, у всех четырёх — лимиты
+  памяти/CPU/pids; у перезапущенных 30.11.2026 сервисов включена ротация
+  логов (10 МБ × 3 файла на контейнер);
+* саундборд: `/api/preview`, `/api/status`, `/api/voice`, изменения и поток
+  событий требуют сессию Stoat (поток — по короткоживущему тикету); есть
+  rate limit по IP, семафор `ffmpeg` (2 одновременно) и квота на каталог
+  звуков (300 файлов / 500 МБ); `app.js` собирает сообщения об ошибках через
+  `textContent`;
+* `/emoji/*` пропускает только `^/emoji/<pack>/<code>.svg$`, остальное —
+  `404`; флаг `--cors` у `sirv` убран;
 * админ-API Caddy (`2019/tcp`) не опубликован;
 * `invite_only = true`: без кода аккаунт не создать. Пользователей 4,
   `privileged` — только владелец;
@@ -59,12 +75,12 @@
 |---|---|---|---|
 | 1 | SSH роутера доступен из интернета (`dropbear_0.48`) | критический | открыт |
 | 2 | Kali: `privileged=true`, ttyd без пароля в LAN | высокий | открыт |
-| 3 | Саундборд: открытые эндпоинты, нет лимитов, XSS | высокий | открыт |
-| 4 | Веб-клиент без HSTS/CSP/анти-clickjacking | средний | открыт |
-| 5 | `/emoji/*` — прокси в чужой CDN по любому пути | средний | открыт |
+| 3 | Саундборд: открытые эндпоинты, нет лимитов, XSS | высокий | **исправлен 30.11.2026** |
+| 4 | Веб-клиент без HSTS/CSP/анти-clickjacking | средний | **исправлен 30.11.2026** |
+| 5 | `/emoji/*` — прокси в чужой CDN по любому пути | средний | **исправлен 30.11.2026** |
 | 6 | Пароли БД/Rabbit/MinIO, права на конфиги | средний | открыт |
 | 7 | Бэкапов базы нет | средний | открыт |
-| 8 | Гигиена: firewall, обновления, Ollama, LiveKit, логи | низкий | открыт |
+| 8 | Гигиена: firewall, обновления, Ollama, LiveKit, логи | низкий | частично: ротация логов включится после перезапуска, остальное открыто |
 
 ### 1. SSH роутера смотрит в интернет
 
@@ -157,37 +173,48 @@ docker start kali         # вернуть, когда действительн�
 * смонтирован `livekit.yml` с ключом и секретом LiveKit: компромисс
   саундборда = ключи голосового сервера.
 
-Как исправить (пакет A):
+Что сделано 30.11.2026 (пакет A):
 
-1. Лимиты в `soundboard/server.js`:
-   * token bucket на IP для `/api/preview` (например 30/мин) и `/api/play`
-     (например 10/мин), ответ `429` с `Retry-After`;
-   * семафор на `toPcm()` (1–2 параллельные конвертации, остальные — в
-     очередь с таймаутом), чтобы `ffmpeg` не выедал CPU;
-   * потолок размера каталога `sounds/` и числа файлов, чтобы участник не
-     забил диск.
-2. Авторизация: `/api/preview` и `/api/status` — только с токеном сессии.
-   Плеер в `app.js` грузит превью через `fetch` с заголовком
-   `x-session-token` и `URL.createObjectURL(blob)`, а не через
-   `<audio src>` (в `src` заголовки не передать).
-3. XSS: заменить `innerHTML` с текстом ошибки на `textContent` (или собрать
-   узел через `createElement`).
-4. Docker: `security_opt: [no-new-privileges:true]`, `cap_drop: [ALL]`,
-   `read_only: true` + `tmpfs: [/tmp]`, `pids_limit: 256`,
-   `mem_limit: 512m`, `cpus: 1.0`, запуск от непривилегированного
-   пользователя (каталог `/sounds` и том `/cache` должны быть ему доступны).
-5. Секрет LiveKit: оставить монтирование, но с `read_only: true` (уже так) и
-   помнить, что сервис обязан работать в отдельном контейнере без лишних
-   прав.
+1. Лимиты по IP (`rateLimit()` в `server.js`, адрес берётся из
+   `X-Forwarded-For`, который ставит Caddy): `/api/preview` 30/мин,
+   `/api/play` 30/мин, `/api/status` и `/api/voice` 120/мин, загрузка
+   `/api/sounds` 40/час, правка/удаление 60/мин, тикет потока 30/мин.
+   Ответ `429` с `Retry-After`.
+2. Семафор на `toPcm()`: 2 конвертации одновременно, очередь 24, ожидание
+   20 с и `503` по таймауту. Каталог звуков ограничен 300 файлами / 500 МБ
+   (`507`).
+3. Авторизация: `/api/preview`, `/api/status`, `/api/voice` и все мутации
+   требуют `X-Session-Token`. Проверка кэшируется на 60 с
+   (`requireUserCached`), иначе опрос статуса каждые 4 с бил бы в API.
+4. Поток SSE: `EventSource` не умеет заголовки, поэтому страница берёт
+   HMAC-тикет на `/api/events/ticket` (живёт 2 минуты) и подключается к
+   `/api/events?ticket=…`. Токен сессии не попадает в URL и логи; при обрыве
+   клиент переподключается уже с новым тикетом. Одновременно не больше 64
+   потоков, по 8 на IP.
+5. Превью: `app.js` и патч в клиенте качают WAV через `fetch` с заголовком и
+   играют из `URL.createObjectURL(blob)`; объект освобождается в
+   `stopPreview()`.
+6. XSS: текст ошибки собирается через `createElement`/`textContent`.
+7. Docker: `security_opt: [no-new-privileges:true]`, `cap_drop: [ALL]`,
+   `read_only: true` + `tmpfs: /tmp`, `pids: 256`, `cpus: 1.5`,
+   `memory: 768M`. Оставлена одна capability — `DAC_OVERRIDE`: каталог
+   `soundboard/sounds` и том `/cache` принадлежат пользователю Mac (501), и
+   без неё root в контейнере не запишет туда файл. Запуск от отдельного
+   пользователя отложен: это требует согласованного изменения прав на
+   bind-монтирования и том кэша.
+8. `livekit.yml` по-прежнему монтируется только для чтения.
 
-Проверка после:
+Проверка после (выполнено 30.11.2026):
 
 ```bash
 D=mystoat53382472.duckdns.org
 
 # без токена — отказ
-curl -s -o /dev/null -w '%{http_code}\n' "https://$D/soundboard/api/status"          # 401
-curl -s -o /dev/null -w '%{http_code}\n' "https://$D/soundboard/api/preview?id=<id>" # 401
+curl -s -o /dev/null -w '%{http_code}\n' "https://$D/soundboard/api/status"           # 401
+curl -s -o /dev/null -w '%{http_code}\n' "https://$D/soundboard/api/preview?id=<id>"  # 401
+curl -s -o /dev/null -w '%{http_code}\n' "https://$D/soundboard/api/events"           # 401
+curl -s -o /dev/null -w '%{http_code}\n' "https://$D/soundboard/api/events/ticket"    # 401
+curl -s -o /dev/null -w '%{http_code}\n' "https://$D/soundboard/api/config"           # 200 (осознанно)
 
 # с токеном — лимит срабатывает после 30 запросов
 TOKEN=<токен сессии Stoat>
@@ -196,6 +223,12 @@ for i in $(seq 1 40); do
     "https://$D/soundboard/api/preview?id=<id>&volume=0"
 done; echo                                                                           # 200 … 429
 ```
+
+Эти проверки прогнаны 30.11.2026: `401` на всех защищённых путях, тикет
+выдаётся, поток по тикету отдаёт событие `sounds`, битый тикет — `401`,
+превью с токеном — `200 audio/wav`. Заодно проверено в браузере: кнопка
+саундборда в клиенте появляется после входа, панель открывается, звук
+виден.
 
 ### 4. Веб-клиент без защитных заголовков
 
@@ -208,7 +241,8 @@ done; echo                                                                      
 наша из §3 или найденная в самом Stoat — сразу уводит токен сессии, потому что
 CSP её не ограничивает.
 
-Как исправить (пакет A, в `Caddyfile`, до `reverse_proxy`):
+Что сделано 30.11.2026 (пакет A) — блок `header` в `Caddyfile`, сразу после
+`tls`, так что он применяется ко всем ответам сайта:
 
 ```caddyfile
 	header {
@@ -216,27 +250,36 @@ CSP её не ограничивает.
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "SAMEORIGIN"
 		Referrer-Policy "strict-origin-when-cross-origin"
-		Permissions-Policy "geolocation=(), payment=(), usb=()"
+		Permissions-Policy "geolocation=(), payment=(), usb=(), microphone=(self), camera=(self), display-capture=(self)"
 		Cross-Origin-Opener-Policy "same-origin"
+		Content-Security-Policy-Report-Only "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: data: blob:; worker-src 'self' blob:; frame-src 'self'"
 		-Server
 	}
 ```
 
-Важно: **не** добавлять в `Permissions-Policy` запрет на `microphone`,
-`camera` и `display-capture` — иначе перестанут работать звонки и демонстрация
-экрана.
+`X-Frame-Options` не мешает десктоп-клиенту: Avia грузит приложение
+`BrowserWindow.loadURL(...)` как обычную страницу, а не в `<iframe>`.
 
-CSP вводить в два шага: сначала `Content-Security-Policy-Report-Only` с
-`default-src 'self'`, `img-src 'self' data: blob:`, `media-src 'self' blob:`,
-`connect-src 'self' wss:`, `frame-ancestors 'self'`, `object-src 'none'`,
-посмотреть нарушения в консоли (эмодзи, gifbox, вложения) и только потом
-включить принудительно. Строгий CSP сразу сломает клиент: патчи из `web/`
-добавляют inline-скрипты, поэтому понадобится либо `'unsafe-inline'` для
-`script-src`, либо nonce — это отдельная задача.
+Важно: в `Permissions-Policy` **разрешены** `microphone`, `camera` и
+`display-capture` для своего origin — иначе перестанут работать звонки и
+демонстрация экрана. `geolocation`, `payment` и `usb` запрещены.
 
-`Access-Control-Allow-Origin: *` даёт флаг `--cors` у `sirv` в
-`compose.yml`; для same-origin SPA он не нужен. Убирать — вместе с проверкой
-десктоп-клиента (он ходит на тот же домен, но проверить стоит).
+CSP включён в режиме `Report-Only`: патчи из `web/` добавляют inline-скрипты,
+поэтому сначала собираем нарушения в консоли (при загрузке клиента и открытии
+панели саундборда 30.11.2026 их не было), потом можно ужесточать и включать
+принудительно. Для этого понадобится либо `'unsafe-inline'` в `script-src`,
+либо nonce — это отдельная задача.
+
+`Access-Control-Allow-Origin: *` давал флаг `--cors` у `sirv` в `compose.yml`;
+он убран — SPA и десктоп-клиент ходят на тот же origin.
+
+Проверка (выполнено 30.11.2026 — все заголовки на месте, `Server` скрыт):
+
+```bash
+D=mystoat53382472.duckdns.org
+curl -sI "https://$D/" | grep -iE \
+  'strict-transport|x-frame|content-security|referrer|permissions|cross-origin-opener|^server'
+```
 
 ### 5. `/emoji/*` как прокси в чужой CDN
 
@@ -245,7 +288,7 @@ CSP вводить в два шага: сначала `Content-Security-Policy-R
 превращается в прокси к чужому CDN: чужой трафик идёт с нашего IP, а
 неожиданные пути могут вернуть неожиданный ответ.
 
-Как исправить:
+Что сделано 30.11.2026:
 
 ```nginx
 		# только SVG эмодзи: /emoji/twemoji/1f600.svg, /emoji/fluent-3d/...
@@ -258,12 +301,19 @@ CSP вводить в два шага: сначала `Content-Security-Policy-R
 		}
 ```
 
-Проверка:
+Версия nginx в ответах скрыта (`server_tokens off`). Контейнер получил
+`read_only`, `cap_drop: [ALL]`, лимиты и healthcheck на внутренний
+`/healthz` — при первом заходе выяснилось, что без `SETUID`/`SETGID` мастер
+не может опустить воркеры до пользователя `nginx` и они молча умирают (внешне
+контейнер «работает», запросы висят до таймаута). Поэтому у него оставлены
+ровно `CHOWN`, `SETUID`, `SETGID`, а healthcheck теперь видит такую поломку.
+
+Проверка (выполнено 30.11.2026):
 
 ```bash
 D=mystoat53382472.duckdns.org
 curl -s -o /dev/null -w '%{http_code}\n' "https://$D/emoji/twemoji/1f600.svg"   # 200
-curl -s -o /dev/null -w '%{http_code}\n' "https://$D/emoji/../../etc/passwd"     # 404
+curl -s -o /dev/null -w '%{http_code}\n' "https://$D/emoji/foo/bar.png"          # 404
 ```
 
 ### 6. Пароли БД, RabbitMQ, MinIO и права на конфиги
@@ -380,11 +430,15 @@ age -d -i ~/.age/key.txt "backup/db-$STAMP.gz.age" | gzip -dc | head -c 32 | xxd
 
 * **LiveKit v1.9.14** при актуальной ветке v1.13.x. Обновлять вместе с
   `livekit.yml` и перезапуском `soundboard` (он читает те же ключи).
-* **Логи без ротации** у всех сервисов, кроме `emoji-cache`. Добавить
-  `logging: {driver: json-file, options: {max-size: "10m", max-file: "2"}}`.
-* **Образы не закреплены** (`caddy`, `mongo:8`, `rabbitmq:4`,
-  `valkey/valkey:9-alpine`): `docker compose pull` может незаметно принести
-  мажорное обновление. Зафиксировать минорные версии и обновлять осознанно.
+* **Ротация логов** добавлена в `compose.yml` для всех сервисов
+  (`10m` × 3 файла). Применилась 30.11.2026 к пересозданным контейнерам;
+  у `database`, `redis`, `rabbit`, `livekit`, `voice-ingress` и `revcord`
+  она включится после их перезапуска (пакет A, последний шаг). До этого
+  `docker system df` будет показывать рост.
+* **Образы закреплены не все**: Caddy — `docker.io/caddy:2.11.9`; `nginx:alpine`,
+  `mongo:8`, `rabbitmq:4`, `valkey/valkey:9-alpine`, `pgsty/silo` пока по
+  плавающим тегам. `docker compose pull` может незаметно принести мажорное
+  обновление. Зафиксировать остальные — в пакете B, вместе с обновлениями.
 * **`~/stoat` — не git-репозиторий.** Конфиги правятся на месте и дрейфуют.
   Держать копию в git (или `git init` + `git diff` перед каждым деплоем),
   чтобы видеть, что именно изменено.
@@ -399,20 +453,32 @@ age -d -i ~/.age/key.txt "backup/db-$STAMP.gz.age" | gzip -dc | head -c 32 | xxd
 
 Три независимых пакета. Делать по одному, после каждого — проверки и коммит.
 
-### Пакет A — приложение и контейнеры (низкий риск)
+### Пакет A — приложение и контейнеры (низкий риск) — сделан 30.11.2026
 
-- [ ] саундборд: rate limit, семафор `ffmpeg`, ограничение размера каталога
+- [x] саундборд: rate limit, семафор `ffmpeg`, ограничение размера каталога
       звуков
-- [ ] саундборд: `401` на `/api/preview` и `/api/status`, превью через blob
-- [ ] саундборд: `textContent` вместо `innerHTML` в `app.js`
-- [ ] `compose.yml`: `no-new-privileges`, `cap_drop`, `read_only`, лимиты,
-      ротация логов для всех сервисов
-- [ ] `Caddyfile`: HSTS, `X-Frame-Options`, `Referrer-Policy`,
+- [x] саундборд: `401` на `/api/preview`, `/api/status`, `/api/voice`,
+      мутациях; поток событий по тикету; превью через blob
+- [x] саундборд: `textContent` вместо `innerHTML` в `app.js`
+- [x] `compose.yml`: `no-new-privileges`, `cap_drop`, `read_only`, лимиты,
+      ротация логов
+- [x] `Caddyfile`: HSTS, `X-Frame-Options`, `Referrer-Policy`,
       `Permissions-Policy`, `Cross-Origin-Opener-Policy`, CSP Report-Only
-- [ ] `emoji-cache/nginx.conf`: только `^/emoji/<pack>/<code>.svg$`
-- [ ] убрать `--cors` у `sirv` и проверить веб- и десктоп-клиент
-- [ ] закрепить версии образов
-- [ ] проверить: звонок, демонстрация экрана, эмодзи, саундборд, вход
+- [x] `emoji-cache/nginx.conf`: только `^/emoji/<pack>/<code>.svg$`,
+      healthcheck, `server_tokens off`
+- [x] убрать `--cors` у `sirv`
+- [x] закрепить Caddy: `docker.io/caddy:2.11.9` вместо `latest`
+- [x] проверить: эмодзи, саундборд (панель, поток, превью), вход в веб-клиент
+- [ ] перезапустить `database`, `redis`, `rabbit`, `livekit`, `voice-ingress`,
+      `revcord`, чтобы ротация логов и `no-new-privileges` применились и к ним
+      (нужно короткое окно: перезапуск LiveKit обрывает активные звонки)
+- [ ] проверить звонок и демонстрацию экрана после `Permissions-Policy`
+
+Замечание по деплою: Caddy резолвит адреса апстримов при старте
+(`api:14702`, `web:5000`, …). Если пересоздать контейнер сервиса, Caddy
+продолжит стучаться на старый IP, и запросы будут висеть до таймаута. После
+`docker compose up -d --no-deps --force-recreate <svc>` нужно пересоздать (или
+перезагрузить) `caddy`.
 
 ### Пакет B — хост и LAN (средний риск, часть руками)
 
@@ -468,9 +534,21 @@ softwareupdate -l
 
 Пока считаем приемлемыми — пересмотреть, если изменится контекст:
 
-* **Публичный `/soundboard/api/config` и `/api/events`** после пакета A
-  остаются без токена: они отдают только список звуков и общую громкость,
-  секретов и id каналов там нет.
+* **Публичный `/soundboard/api/config`** остаётся без токена: клиент читает
+  его ещё до входа, а внутри только список звуков, их громкость и
+  `maxUploadMb` — секретов и id каналов нет. `/api/status`, `/api/voice` и
+  поток `/api/events` теперь требуют сессию (поток — по тикету).
+* **Часть capabilities оставлена**: `caddy` — `NET_BIND_SERVICE` (порты
+  80/443) и `DAC_OVERRIDE` (запись в `./data/caddy-*`, владелец 501);
+  `soundboard` — `DAC_OVERRIDE` (запись в `./soundboard/sounds` и том
+  `/cache`); `emoji-cache` — `CHOWN`, `SETUID`, `SETGID` (сброс воркеров до
+  пользователя `nginx`). Остальные capability сняты, у всех четырёх есть
+  `no-new-privileges`. Переход на непривилегированных пользователей — пакет C,
+  вместе с правами на bind-монтирования.
+* **Не все образы закреплены**: Caddy закреплён на `2.11.9` (он терминирует
+  TLS), а `nginx:alpine`, `mongo:8`, `rabbitmq:4`, `valkey:9-alpine`,
+  `pgsty/silo` пока ходят по плавающим тегам. Пиннинг остальных — вместе с
+  обновлениями в пакете B, чтобы не менять полстека за один раз.
 * **Нет captcha и подтверждения почты** — регистрация закрыта инвайтами.
 * **Порты LiveKit открыты в интернет** — иначе не работает WebRTC при
   symmetric NAT. Ограничить по источнику их нельзя.
@@ -498,3 +576,4 @@ softwareupdate -l
 | Дата | Что сделано | Изменения в стеке |
 |---|---|---|
 | 2026-11-30 | внешнее сканирование, аудит хоста, контейнеров, конфигов, саундборда, веб-клиента; этот документ | нет, только чтение |
+| 2026-11-30 | пакет A: защита саундборда (лимиты, семафор, квота, авторизация, тикет SSE, blob-превью, XSS), заголовки Caddy (HSTS, CSP Report-Only, `Permissions-Policy`), SVG-only `emoji-cache`, `no-new-privileges`/`cap_drop`/`read_only`/лимиты/ротация логов в `compose.yml`, Caddy закреплён на 2.11.9 | пересозданы `soundboard`, `web`, `caddy`, `emoji-cache` и stateless-сервисы; база, Redis, RabbitMQ, LiveKit, `voice-ingress`, `revcord` ждут окна перезапуска |

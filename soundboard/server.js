@@ -35,6 +35,15 @@ const MAX_SECONDS = Number(process.env.MAX_SOUND_SECONDS || 15);
 const MIN_INTERVAL_MS = Number(process.env.MIN_INTERVAL_MS || 1500);
 const MAX_QUEUED = Number(process.env.MAX_QUEUED || 8);
 const MAX_UPLOAD_BYTES = Math.round(Number(process.env.MAX_UPLOAD_MB || 25) * 1024 * 1024);
+// Abuse guards. The board is reachable from the internet and one preview
+// spawns ffmpeg, so a single `while true; curl` could otherwise take every
+// core. All limits are per process and reset on restart.
+const MAX_CONVERSIONS = Math.max(1, Number(process.env.MAX_CONVERSIONS || 2));
+const MAX_PENDING_CONVERSIONS = Math.max(1, Number(process.env.MAX_PENDING_CONVERSIONS || 24));
+const MAX_SOUNDS = Math.max(1, Number(process.env.MAX_SOUNDS || 300));
+const MAX_SOUNDS_MB = Math.max(1, Number(process.env.MAX_SOUNDS_TOTAL_MB || 500));
+const MAX_SSE_CLIENTS = Math.max(1, Number(process.env.MAX_SSE_CLIENTS || 64));
+const MAX_SSE_PER_IP = Math.max(1, Number(process.env.MAX_SSE_PER_IP || 8));
 const FRAME_SAMPLES = 960; // 20 ms at 48 kHz
 const FRAME_MS = (FRAME_SAMPLES / 48000) * 1000;
 const LEAD_MS = 60; // pre-buffer so the source never runs dry between frames
@@ -570,6 +579,7 @@ async function loadSounds(force = false) {
 // EventSource open; every change of the folder pushes the new list.
 
 const sseClients = new Set();
+const sseByIp = new Map();
 let soundsSignature = '';
 // Last shared volume sent to clients; used to broadcast only real changes.
 let masterVolume = DEFAULT_VOLUME;
@@ -633,6 +643,41 @@ function scheduleSoundsRefresh() {
 
 const conversions = new Map();
 
+// Two ffmpeg runs at a time keep the CPU usable for LiveKit; more requests
+// wait their turn instead of spawning more processes. A slot is handed over
+// directly to the next waiter, so the counter never has to go down and up.
+let conversionsActive = 0;
+const conversionWaiters = [];
+
+function acquireConversionSlot() {
+  if (conversionsActive < MAX_CONVERSIONS) {
+    conversionsActive += 1;
+    return Promise.resolve();
+  }
+  if (conversionWaiters.length >= MAX_PENDING_CONVERSIONS) {
+    return Promise.reject(new HttpError(429, 'Слишком много конвертаций, попробуйте позже'));
+  }
+  return new Promise((resolve, reject) => {
+    const entry = { resolve, reject };
+    entry.timer = setTimeout(() => {
+      const index = conversionWaiters.indexOf(entry);
+      if (index !== -1) conversionWaiters.splice(index, 1);
+      reject(new HttpError(503, 'Конвертация занята, попробуйте позже'));
+    }, 20000);
+    conversionWaiters.push(entry);
+  });
+}
+
+function releaseConversionSlot() {
+  const next = conversionWaiters.shift();
+  if (next) {
+    clearTimeout(next.timer);
+    next.resolve();
+  } else {
+    conversionsActive = Math.max(0, conversionsActive - 1);
+  }
+}
+
 // All converted files belong to one shared volume. When it changes, every key
 // changes too, so the old files are dead weight: drop them instead of letting
 // the cache grow with one copy per slider position.
@@ -695,59 +740,65 @@ async function toPcm(sound) {
   if (conversions.has(key)) return conversions.get(key);
 
   const job = (async () => {
-    await fsp.mkdir(CACHE_DIR, { recursive: true });
-    const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
+    await acquireConversionSlot();
+    try {
+      await fsp.mkdir(CACHE_DIR, { recursive: true });
+      const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
 
-    // Loudness, not peak: a sustained horn and a short bell should sit at a
-    // similar perceived level. Aim for -20 dBFS RMS and never exceed
-    // -1.5 dBFS peak, so meme sounds are audible without being painful.
-    const levels = await measureLevels(sound.file);
-    const normaliseGain = levels
-      ? Math.max(0, Math.min(
-        MAX_GAIN_DB,
-        TARGET_RMS_DB - levels.mean,
-        TARGET_PEAK_DB - levels.peak,
-      ))
-      : 0;
-    // The two sliders are relative to that matched level: the per-sound one in
-    // meta.json and the shared one in settings.json. Both are capped at 100 %,
-    // so nothing can be pushed above the -1.5 dBFS ceiling; 0 produces real
-    // silence. The limiter stays only as a safety net if the range grows.
-    const factor = (sound.volume / 100) * (master / 100);
-    const gain = factor > 0 ? normaliseGain + 20 * Math.log10(factor) : 0;
-    const chain = factor <= 0
-      ? 'volume=0'
-      : `volume=${gain.toFixed(2)}dB${factor > 1 ? ',alimiter=limit=0.8414:level=0' : ''}`;
-    const filters = ['-af', chain];
+      // Loudness, not peak: a sustained horn and a short bell should sit at a
+      // similar perceived level. Aim for -20 dBFS RMS and never exceed
+      // -1.5 dBFS peak, so meme sounds are audible without being painful.
+      const levels = await measureLevels(sound.file);
+      const normaliseGain = levels
+        ? Math.max(0, Math.min(
+          MAX_GAIN_DB,
+          TARGET_RMS_DB - levels.mean,
+          TARGET_PEAK_DB - levels.peak,
+        ))
+        : 0;
+      // The two sliders are relative to that matched level: the per-sound one
+      // in meta.json and the shared one in settings.json. Both are capped at
+      // 100 %, so nothing can be pushed above the -1.5 dBFS ceiling; 0
+      // produces real silence. The limiter stays only as a safety net if the
+      // range grows.
+      const factor = (sound.volume / 100) * (master / 100);
+      const gain = factor > 0 ? normaliseGain + 20 * Math.log10(factor) : 0;
+      const chain = factor <= 0
+        ? 'volume=0'
+        : `volume=${gain.toFixed(2)}dB${factor > 1 ? ',alimiter=limit=0.8414:level=0' : ''}`;
+      const filters = ['-af', chain];
 
-    await new Promise((resolve, reject) => {
-      const ff = spawn('ffmpeg', [
-        '-hide_banner', '-loglevel', 'error', '-y',
-        '-i', sound.file,
-        '-t', String(MAX_SECONDS),
-        ...filters,
-        '-ac', '1',
-        '-ar', '48000',
-        '-f', 's16le',
-        '-acodec', 'pcm_s16le',
-        tmp,
-      ], { stdio: ['ignore', 'ignore', 'pipe'] });
+      await new Promise((resolve, reject) => {
+        const ff = spawn('ffmpeg', [
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-i', sound.file,
+          '-t', String(MAX_SECONDS),
+          ...filters,
+          '-ac', '1',
+          '-ar', '48000',
+          '-f', 's16le',
+          '-acodec', 'pcm_s16le',
+          tmp,
+        ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
-      let stderr = '';
-      ff.stderr.on('data', (chunk) => {
-        stderr += chunk.toString();
-        if (stderr.length > 4000) stderr = stderr.slice(-4000);
+        let stderr = '';
+        ff.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+          if (stderr.length > 4000) stderr = stderr.slice(-4000);
+        });
+        ff.on('error', reject);
+        ff.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`ffmpeg exited with ${code}: ${stderr.trim().slice(0, 300)}`));
+        });
       });
-      ff.on('error', reject);
-      ff.on('close', (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`ffmpeg exited with ${code}: ${stderr.trim().slice(0, 300)}`));
-      });
-    });
-    await fsp.rename(tmp, out);
-    const level = factor <= 0 ? '-inf' : `${gain >= 0 ? '+' : ''}${gain.toFixed(1)}`;
-    log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, volume ${sound.volume}% x ${master}%, gain ${level} dB)`);
-    return out;
+      await fsp.rename(tmp, out);
+      const level = factor <= 0 ? '-inf' : `${gain >= 0 ? '+' : ''}${gain.toFixed(1)}`;
+      log(`converted ${sound.id} -> ${path.basename(out)} (mean ${levels?.mean ?? '?'} dB, peak ${levels?.peak ?? '?'} dB, volume ${sound.volume}% x ${master}%, gain ${level} dB)`);
+      return out;
+    } finally {
+      releaseConversionSlot();
+    }
   })();
 
   conversions.set(key, job);
@@ -825,6 +876,17 @@ async function uploadSound(req, token) {
   const user = await requireUser(token);
   await requireServerMember(user._id);
 
+  // Members may add sounds, but the shared folder must not fill the disk.
+  // The list is cached, so this costs one readdir at most.
+  const existing = await loadSounds();
+  if (existing.list.length >= MAX_SOUNDS) {
+    throw new HttpError(507, `Достигнут лимит: ${MAX_SOUNDS} звуков`);
+  }
+  const usedBytes = existing.list.reduce((sum, sound) => sum + sound.size, 0);
+  if (usedBytes >= MAX_SOUNDS_MB * 1024 * 1024) {
+    throw new HttpError(507, `Каталог звуков заполнен (${MAX_SOUNDS_MB} МБ)`);
+  }
+
   const header = req.headers['x-filename'];
   if (typeof header !== 'string' || !header) throw new HttpError(400, 'Не указано имя файла');
 
@@ -872,6 +934,9 @@ async function uploadSound(req, token) {
     handle = null;
 
     if (size === 0) throw new HttpError(400, 'Пустой файл');
+    if (usedBytes + size > MAX_SOUNDS_MB * 1024 * 1024) {
+      throw new HttpError(507, `Каталог звуков заполнен (${MAX_SOUNDS_MB} МБ)`);
+    }
     if (!(await probeAudio(tmp))) throw new HttpError(400, 'В файле не найден звук');
 
     await fsp.rename(tmp, target);
@@ -1189,6 +1254,48 @@ function sessionFor(channelId, create = true) {
   return session;
 }
 
+// ---------------------------------------------------------------- Limits
+//
+// In-memory counters: there is exactly one process, and losing them on
+// restart is the right trade-off. The client address comes from Caddy, which
+// sets X-Forwarded-For itself; take the last hop, the part we appended.
+const rateBuckets = new Map();
+
+function clientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded) {
+    const parts = forwarded.split(',');
+    const last = parts[parts.length - 1].trim();
+    if (net.isIP(last)) return last;
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function rateLimit(req, bucket, limit, windowMs) {
+  const key = `${bucket}|${clientIp(req)}`;
+  const now = Date.now();
+  let entry = rateBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + windowMs };
+    rateBuckets.set(key, entry);
+  }
+  entry.count += 1;
+
+  // A scan from many addresses must not grow the map without bound.
+  if (rateBuckets.size > 2000) {
+    for (const [otherKey, other] of rateBuckets) {
+      if (other.resetAt <= now) rateBuckets.delete(otherKey);
+    }
+  }
+
+  if (entry.count > limit) {
+    const retry = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    const error = new HttpError(429, `Слишком много запросов, подождите ${retry} с`);
+    error.retryAfter = retry;
+    throw error;
+  }
+}
+
 // ---------------------------------------------------------------- HTTP
 
 function sendJson(res, status, payload) {
@@ -1197,6 +1304,7 @@ function sendJson(res, status, payload) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Content-Length': Buffer.byteLength(body),
+    'X-Content-Type-Options': 'nosniff',
   });
   res.end(body);
 }
@@ -1229,6 +1337,59 @@ function sessionToken(req, body) {
 async function requireUser(token) {
   if (!token) throw new HttpError(401, 'Нужно войти в Stoat');
   return apiFetch('/users/@me', { token });
+}
+
+// /api/status is polled every 4 s, and opening the page asks twice more, so
+// validating the same token against the API each time is wasteful. Cache the
+// answer briefly; mutations still use the uncached requireUser.
+const sessionCache = new Map();
+const SESSION_TTL_MS = 60 * 1000;
+
+async function requireUserCached(token) {
+  if (!token) throw new HttpError(401, 'Нужно войти в Stoat');
+  const key = crypto.createHash('sha256').update(token).digest('base64url');
+  const hit = sessionCache.get(key);
+  if (hit && Date.now() - hit.at < SESSION_TTL_MS) return hit.user;
+
+  const user = await requireUser(token);
+  sessionCache.set(key, { at: Date.now(), user });
+  if (sessionCache.size > 200) {
+    const now = Date.now();
+    for (const [otherKey, other] of sessionCache) {
+      if (now - other.at >= SESSION_TTL_MS) sessionCache.delete(otherKey);
+    }
+  }
+  return user;
+}
+
+// EventSource cannot send headers, and a session token in a URL ends up in
+// history and proxy logs. The page asks for a short-lived signed ticket
+// instead; the stream URL then carries something useless two minutes later.
+const streamTicketSecret = crypto.randomBytes(32);
+const STREAM_TICKET_MS = 2 * 60 * 1000;
+
+function makeStreamTicket() {
+  const exp = Date.now() + STREAM_TICKET_MS;
+  const nonce = crypto.randomBytes(9).toString('base64url');
+  const sig = crypto.createHmac('sha256', streamTicketSecret)
+    .update(`${exp}.${nonce}`)
+    .digest('base64url');
+  return `${exp}.${nonce}.${sig}`;
+}
+
+function readStreamTicket(value) {
+  if (typeof value !== 'string') return false;
+  const parts = value.split('.');
+  if (parts.length !== 3) return false;
+  const [exp, nonce, sig] = parts;
+  const expected = crypto.createHmac('sha256', streamTicketSecret)
+    .update(`${exp}.${nonce}`)
+    .digest('base64url');
+  const given = Buffer.from(sig);
+  const want = Buffer.from(expected);
+  if (given.length !== want.length) return false;
+  if (!crypto.timingSafeEqual(given, want)) return false;
+  return Number(exp) > Date.now();
 }
 
 // Membership lookups are the most rate-limited calls, and they change rarely.
@@ -1393,7 +1554,27 @@ async function handle(req, res) {
   }
   const route = pathname.slice(BASE.length) || '/';
 
+  if (route === '/api/events/ticket' && req.method === 'GET') {
+    rateLimit(req, 'ticket', 30, 60 * 1000);
+    await requireUserCached(sessionToken(req, null));
+    sendJson(res, 200, { ticket: makeStreamTicket(), ttlMs: STREAM_TICKET_MS });
+    return;
+  }
+
   if (route === '/api/events' && req.method === 'GET') {
+    if (!readStreamTicket(url.searchParams.get('ticket'))) {
+      throw new HttpError(401, 'Нужен тикет для потока событий');
+    }
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      throw new HttpError(503, 'Поток событий перегружен');
+    }
+    const ip = clientIp(req);
+    const fromIp = sseByIp.get(ip) || 0;
+    if (fromIp >= MAX_SSE_PER_IP) {
+      throw new HttpError(429, 'Слишком много подключений к потоку событий');
+    }
+    sseByIp.set(ip, fromIp + 1);
+
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store, no-transform',
@@ -1410,6 +1591,9 @@ async function handle(req, res) {
     req.on('close', () => {
       clearInterval(heartbeat);
       sseClients.delete(res);
+      const left = (sseByIp.get(ip) || 1) - 1;
+      if (left <= 0) sseByIp.delete(ip);
+      else sseByIp.set(ip, left);
     });
 
     soundsPayload()
@@ -1439,13 +1623,16 @@ async function handle(req, res) {
   }
 
   if (route === '/api/voice' && req.method === 'GET') {
+    rateLimit(req, 'voice', 120, 60 * 1000);
     const token = sessionToken(req, null);
-    const me = await requireUser(token);
+    const me = await requireUserCached(token);
     sendJson(res, 200, { channelId: await currentVoiceChannel(me._id) });
     return;
   }
 
   if (route === '/api/preview' && req.method === 'GET') {
+    rateLimit(req, 'preview', 30, 60 * 1000);
+    await requireUserCached(sessionToken(req, null));
     const id = url.searchParams.get('id') || '';
     const { byId } = await loadSounds();
     const base = byId.get(id);
@@ -1472,36 +1659,43 @@ async function handle(req, res) {
   }
 
   if (route === '/api/play' && req.method === 'POST') {
+    rateLimit(req, 'play', 30, 60 * 1000);
     const token = sessionToken(req, null);
     sendJson(res, 202, await playSound(req, token));
     return;
   }
 
   if (route === '/api/sounds' && req.method === 'POST') {
+    rateLimit(req, 'upload', 40, 60 * 60 * 1000);
     const token = sessionToken(req, null);
     sendJson(res, 201, await uploadSound(req, token));
     return;
   }
 
   if (route === '/api/sounds/update' && req.method === 'POST') {
+    rateLimit(req, 'edit', 60, 60 * 1000);
     const token = sessionToken(req, null);
     sendJson(res, 200, await updateSoundMeta(req, token));
     return;
   }
 
   if (route === '/api/sounds/delete' && req.method === 'POST') {
+    rateLimit(req, 'edit', 60, 60 * 1000);
     const token = sessionToken(req, null);
     sendJson(res, 200, await deleteSound(req, token));
     return;
   }
 
   if (route === '/api/settings' && req.method === 'POST') {
+    rateLimit(req, 'settings', 30, 60 * 1000);
     const token = sessionToken(req, null);
     sendJson(res, 200, await updateSettings(req, token));
     return;
   }
 
   if (route === '/api/status' && req.method === 'GET') {
+    rateLimit(req, 'status', 120, 60 * 1000);
+    await requireUserCached(sessionToken(req, null));
     sendJson(res, 200, {
       channels: [...sessions.values()]
         .filter((session) => session.connected || session.connecting)
@@ -1556,6 +1750,7 @@ const server = http.createServer((req, res) => {
     const status = error instanceof HttpError ? error.status : 500;
     if (status >= 500) log(`error ${req.method} ${req.url}: ${error.message}`);
     if (!res.headersSent) {
+      if (error.retryAfter) res.setHeader('Retry-After', String(error.retryAfter));
       sendJson(res, status, { error: error.message || 'Внутренняя ошибка' });
     } else {
       res.end();
