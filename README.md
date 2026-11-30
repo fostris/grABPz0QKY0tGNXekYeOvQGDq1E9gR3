@@ -89,7 +89,7 @@ docker compose ps
 | [docs/operations.md](docs/operations.md) | ежедневные команды, обновления, бэкапы, сертификаты, инвайты |
 | [docs/soundboard.md](docs/soundboard.md) | саундборд: страница, панель в клиенте, свои звуки |
 | [docs/revcord.md](docs/revcord.md) | мост Discord ↔ Stoat |
-| [docs/client.md](docs/client.md) | десктоп-клиент, эмодзи, патч смены статуса |
+| [docs/client.md](docs/client.md) | десктоп-клиент, автообновление, эмодзи, патч смены статуса |
 | [docs/i18n.md](docs/i18n.md) | русский интерфейс: каталог, патч строк, даты и длительности |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | микрофон, демонстрация экрана, звук в звонке |
 
