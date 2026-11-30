@@ -24,7 +24,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.SOUNDBOARD_WEB_DIR || "/app/dist_injected";
-const TAG = "soundboard-patch-14";
+const TAG = "soundboard-patch-15";
 const MARK = "__stoatSoundboardPatch";
 const BOT_ID = process.env.SOUNDBOARD_BOT_USER_ID || "01M8HHWR1FNAY1REAYEHNFRXK6";
 
@@ -62,6 +62,52 @@ const SNIPPET = String.raw`(() => {
 		} catch (e) {
 			return '';
 		}
+	}
+
+	// The login screen is served from the same URL and gets this patch too, so
+	// the soundboard must stay out of sight until there is a session. It also
+	// hides itself when the server rejects the token (expired session); a new
+	// login changes the token and brings the button back.
+	var authToken = null;
+	var authBlocked = false;
+	var authTimer = null;
+	var authVisible = null;
+
+	function isAuthorized() {
+		return !!getToken() && !authBlocked;
+	}
+
+	function syncAuth() {
+		var token = getToken();
+		if (token !== authToken) {
+			authToken = token;
+			authBlocked = false;
+			state.loaded = false;
+		}
+		var visible = isAuthorized();
+		if (visible === authVisible) return;
+		authVisible = visible;
+		host.style.display = visible ? '' : 'none';
+		if (!visible) close();
+	}
+
+	// A stored token can be expired while the client still shows its login
+	// screen, so ask the server once whether the session is accepted. Only a
+	// 401 hides the button: a network error must not.
+	function checkSession() {
+		var token = getToken();
+		if (!token) {
+			syncAuth();
+			return;
+		}
+		fetch(BASE + '/api/channels', { headers: { 'X-Session-Token': token } })
+			.then(function (res) {
+				if (res.status === 401 && getToken() === token) {
+					authBlocked = true;
+					syncAuth();
+				}
+			})
+			.catch(function () {});
 	}
 
 	function api(pathname, opts) {
@@ -154,12 +200,15 @@ const SNIPPET = String.raw`(() => {
 
 	var host = document.createElement('div');
 	host.id = 'stoat-soundboard';
+	// Hidden until mount() confirms a session; avoids a flash of the button on
+	// the login screen.
+	host.style.display = 'none';
 	var root = host.attachShadow({ mode: 'open' });
 	root.innerHTML =
 		'<style>' + STYLE + '</style>' +
 		'<div class="wrap">' +
 		'<div class="panel" hidden>' +
-		'<div class="head"><span class="title">Саундборд</span><span class="ver">v14</span><span class="spacer"></span>' +
+		'<div class="head"><span class="title">Саундборд</span><span class="ver">v15</span><span class="spacer"></span>' +
 		'<button class="icon edit" title="Редактировать звуки">✎</button>' +
 		'<button class="icon up" title="Добавить звук">＋</button>' +
 		'<button class="icon refresh" title="Обновить">↻</button>' +
@@ -596,7 +645,9 @@ const SNIPPET = String.raw`(() => {
 			}
 		}).catch(function (err) {
 			state.loaded = false;
+			if (err.status === 401) authBlocked = true;
 			setStatus(err.status === 401 ? 'Войдите в Stoat заново' : (err.message || 'Ошибка загрузки'), 'err');
+			syncAuth();
 		}).then(function () {
 			state.loading = false;
 		});
@@ -859,6 +910,10 @@ const SNIPPET = String.raw`(() => {
 	}
 
 	function open() {
+		if (!isAuthorized()) {
+			syncAuth();
+			return;
+		}
 		els.panel.hidden = false;
 		load(false).then(function () {
 			pollVoice();
@@ -941,6 +996,11 @@ const SNIPPET = String.raw`(() => {
 		}
 		if (!document.getElementById('stoat-soundboard')) document.body.appendChild(host);
 		ensurePageStyle();
+		syncAuth();
+		checkSession();
+		// Logging in or out rewrites localStorage.auth without a reload, so keep
+		// watching it; the read is a single localStorage.getItem per second.
+		if (!authTimer) authTimer = setInterval(syncAuth, 1000);
 		watchJoinCard();
 		connectEvents();
 	}

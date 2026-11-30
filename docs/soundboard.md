@@ -92,21 +92,24 @@ v0.16.5 любой текстовый канал тоже может быть з
   placeholder-плитки участника из `window.__stoatHiddenUserIds`, настоящая
   аудиодорожка при этом остаётся и звук слышен;
 - вход отдельно не нужен: используется сессия клиента из `localStorage.auth`.
+  Пока сессии нет (экран входа) или сервер ответил на токен `401`, кнопка
+  саундборда скрыта (`#stoat-soundboard` получает `display:none`); после входа
+  или обновления токена она появляется сама.
 
 Добавляет её `web/soundboard-patch.js`: монтируется в контейнер `web` и
 применяется на каждом старте после `status-patch.js` (UI живёт в shadow root,
 данные берутся из `/soundboard/api/*`). ID бота для фильтра берётся из
 `SOUNDBOARD_BOT_USER_ID` (задан в `compose.yml` у сервиса `web`). После правки
-скрипта увеличьте его `TAG` (сейчас `soundboard-patch-14`), затем
+скрипта увеличьте его `TAG` (сейчас `soundboard-patch-15`), затем
 `docker compose up -d web`.
 
 Кеш обновляется сам: `TAG` дописывается к адресу входного бандла
-(`/assets/index-….js?v=soundboard-patch-14`) и к записям precache в
+(`/assets/index-….js?v=soundboard-patch-15`) и к записям precache в
 `serviceWorker.js` (включая `index.html`), а Caddy отдаёт клиент с
 `Cache-Control: no-cache`. Поэтому новый `TAG` — это новый URL, который браузер
 ещё не кешировал: достаточно обычной перезагрузки (в AviaClient — перезапуска),
 жёсткий сброс кеша больше не нужен. Проверка: `window.__stoatSoundboardPatch ===
-true`, наличие `#stoat-soundboard` и версия `v14` в заголовке панели.
+true`, наличие `#stoat-soundboard` и версия `v15` в заголовке панели.
 
 ## Свои звуки
 
