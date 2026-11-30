@@ -89,6 +89,7 @@ docker compose ps
 | [docs/soundboard.md](docs/soundboard.md) | саундборд: страница, панель в клиенте, свои звуки |
 | [docs/revcord.md](docs/revcord.md) | мост Discord ↔ Stoat |
 | [docs/client.md](docs/client.md) | десктоп-клиент, эмодзи, патч смены статуса |
+| [docs/i18n.md](docs/i18n.md) | русский интерфейс: каталог, патч строк, даты и длительности |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | микрофон, демонстрация экрана, звук в звонке |
 
 ## Эксплуатация в двух командах

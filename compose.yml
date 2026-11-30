@@ -253,6 +253,22 @@ services:
         source: ./web/soundboard-patch.js
         target: /opt/soundboard-patch.js
         read_only: true
+      # Russian UI: the upstream locale catalog is missing a few strings and
+      # some labels are hardcoded in the bundle, so the patch merges
+      # web/i18n-ru.json into the ru catalog and rewrites the display literals
+      # from web/i18n-ui.json. See docs/i18n.md.
+      - type: bind
+        source: ./web/i18n-patch.js
+        target: /opt/i18n-patch.js
+        read_only: true
+      - type: bind
+        source: ./web/i18n-ru.json
+        target: /opt/i18n-ru.json
+        read_only: true
+      - type: bind
+        source: ./web/i18n-ui.json
+        target: /opt/i18n-ui.json
+        read_only: true
     command:
       - /bin/sh
       - -c
@@ -261,6 +277,7 @@ services:
         node /opt/emoji-patch.js
         node /opt/status-patch.js
         node /opt/soundboard-patch.js
+        node /opt/i18n-patch.js
         exec ./node_modules/.bin/sirv dist_injected --port 5000 --cors --single --host
 
   # Caching proxy for unicode emoji. The web build is patched to load them from
