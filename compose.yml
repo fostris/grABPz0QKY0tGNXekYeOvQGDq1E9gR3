@@ -269,6 +269,13 @@ services:
         source: ./web/i18n-ui.json
         target: /opt/i18n-ui.json
         read_only: true
+      # Our release notes for Settings -> "What's New": i18n-patch copies this
+      # file into dist_injected and points the hardcoded changelog.stoat.chat
+      # URL at /changelog.json.
+      - type: bind
+        source: ./web/changelog.json
+        target: /opt/changelog.json
+        read_only: true
     command:
       - /bin/sh
       - -c

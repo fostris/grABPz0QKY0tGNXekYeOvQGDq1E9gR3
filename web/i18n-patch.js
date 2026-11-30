@@ -14,7 +14,10 @@
 //  2. rewrites the hardcoded display literals from web/i18n-ui.json in the
 //     entry bundle, but only where they are used as display props
 //     (children/title/placeholder/...), never as logic keys;
-//  3. bumps the service worker revision of the catalog chunk so clients with a
+//  3. serves our own changelog (web/changelog.json) instead of the upstream
+//     changelog.stoat.chat host: the settings entry "What's New" and the
+//     one-time popup after login fetch it;
+//  4. bumps the service worker revision of the catalog chunk so clients with a
 //     cached copy fetch the patched one (the chunk keeps its build-time name).
 //
 // The container's inject.js recreates dist_injected from dist on every start,
@@ -24,10 +27,11 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.I18N_WEB_DIR || "/app/dist_injected";
-const TAG = "i18n-patch-6";
+const TAG = "i18n-patch-7";
 const LOCALE = process.env.I18N_LOCALE || "ru";
 const CATALOG_FILE = process.env.I18N_CATALOG || "/opt/i18n-ru.json";
 const UI_FILE = process.env.I18N_UI || "/opt/i18n-ui.json";
+const CHANGELOG_FILE = process.env.I18N_CHANGELOG || "/opt/changelog.json";
 
 const DISPLAY_PROPS = [
   "children",
@@ -187,6 +191,48 @@ if (patchedEntry.includes(nqBad)) {
 
 if (patchedEntry !== entrySrc) {
   fs.writeFileSync(path.join(assetsDir, entryName), patchedEntry);
+}
+
+// --- 1b. our own changelog -------------------------------------------------
+
+// Settings -> "What's New" and the one-time popup after login fetch the latest
+// changelog from a hardcoded upstream host, so they show stoat.chat release
+// notes (or nothing, when that host is unreachable). Point the fetch at a file
+// this container serves itself and drop web/changelog.json next to the app.
+const CHANGELOG_UPSTREAM = "https://changelog.stoat.chat/v1/changelogs/latest";
+const CHANGELOG_LOCAL = "/changelog.json";
+let changelogApplied = false;
+
+if (fs.existsSync(CHANGELOG_FILE)) {
+  let changelog = null;
+  try {
+    changelog = JSON.parse(fs.readFileSync(CHANGELOG_FILE, "utf8"));
+  } catch (err) {
+    console.log(`i18n patch: WARNING ${CHANGELOG_FILE} is not valid JSON: ${err.message}`);
+  }
+
+  const valid =
+    changelog &&
+    ["id", "title", "markdown_content", "published_at"].every(
+      (key) => typeof changelog[key] === "string" && changelog[key].length > 0,
+    );
+
+  if (valid) {
+    // The client validates exactly these four fields before showing the modal.
+    fs.writeFileSync(path.join(DIR, "changelog.json"), JSON.stringify(changelog));
+    const literal = JSON.stringify(CHANGELOG_UPSTREAM);
+    if (patchedEntry.includes(literal)) {
+      patchedEntry = patchedEntry.split(literal).join(JSON.stringify(CHANGELOG_LOCAL));
+      fs.writeFileSync(path.join(assetsDir, entryName), patchedEntry);
+      changelogApplied = true;
+    } else {
+      console.log("i18n patch: WARNING upstream changelog URL not found in the entry bundle");
+    }
+  } else if (changelog) {
+    console.log(
+      `i18n patch: WARNING ${CHANGELOG_FILE} needs string fields id/title/markdown_content/published_at`,
+    );
+  }
 }
 
 // --- 2. merge the Russian catalog ------------------------------------------
@@ -364,6 +410,7 @@ console.log(
   `i18n patch: ${entryName} ui strings=${uiApplied}` +
     (uiMissing ? ` (not found: ${uiMissing})` : "") +
     `; ${chunkName} catalog entries=${catalogApplied}` +
+    `; changelog=${changelogApplied ? "local" : "upstream"}` +
     (retagged ? `; chunks retagged=${retagged}` : "") +
     (bumped ? `; service worker revisions bumped: ${bumped}` : ""),
 );
