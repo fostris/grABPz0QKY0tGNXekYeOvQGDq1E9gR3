@@ -155,7 +155,7 @@ Captcha в конфиге не настроена, поэтому друзьям
   (sshd), `9020`, `5901` (VNC), `1194/udp` (OpenVPN).
 * С Windows/телефона доступ идёт через Tailscale: launchd-задание
   `~/Library/LaunchAgents/local.kali-tailnet.plist` поднимает три `socat` на
-  `100.76.22.67:4200/4242/9020` → `127.0.0.1`. Docker не может слушать адрес
+  `<tailnet-ip>:4200/4242/9020` → `127.0.0.1`. Docker не может слушать адрес
   Tailscale напрямую. Если IP ноды сменится — поправить `bind=` в plist и
   `launchctl bootout gui/501/local.kali-tailnet` + `bootstrap` заново.
 
@@ -163,7 +163,7 @@ Captcha в конфиге не настроена, поэтому друзьям
 docker ps --filter name=kali                # состояние
 docker logs --tail 20 kali                  # entrypoint: sshd + shellinabox
 launchctl print gui/501/local.kali-tailnet | grep -E 'state|pid'
-curl -s -o /dev/null -w '%{http_code}\n' http://100.76.22.67:4200/
+curl -s -o /dev/null -w '%{http_code}\n' http://<tailnet-ip>:4200/
 ```
 
 Пересоздание (без `privileged`, с caps и лимитами) — в

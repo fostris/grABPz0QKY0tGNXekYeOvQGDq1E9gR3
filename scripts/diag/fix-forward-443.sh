@@ -23,7 +23,7 @@ echo '--- manual ssh forward attempt (verbose)'
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
   -o NoHostAuthenticationForLocalhost=yes -o PreferredAuthentications=publickey \
   -o Compression=no -o BatchMode=yes -o IdentitiesOnly=yes -o GSSAPIAuthentication=no \
-  -o Ciphers="^aes128-gcm@openssh.com,aes256-gcm@openssh.com" -o User=nikita \
+  -o Ciphers="^aes128-gcm@openssh.com,aes256-gcm@openssh.com" -o User="$(whoami)" \
   -o ControlMaster=auto -o ControlPath="$HOME/.colima/_lima/colima/ssh.sock" \
   -o ControlPersist=yes -T -O forward -L 0.0.0.0:443:0.0.0.0:443 -N -f -p 58728 127.0.0.1 2>&1 | tail -5
 echo "exit=$?"

@@ -136,7 +136,7 @@
    адрес Tailscale (`cannot assign requested address` — адрес живёт в хостовой
    сети, а не в Colima), поэтому для доступа с других своих устройств на хосте
    работает launchd-задание `local.kali-tailnet`: три `socat`, слушающие
-   `100.76.22.67:4200/4242/9020` и пробрасывающие их на `127.0.0.1`.
+   `<tailnet-ip>:4200/4242/9020` и пробрасывающие их на `127.0.0.1`.
 2. `--privileged` заменён на `cap_drop: [ALL]` и точечный набор:
    `NET_ADMIN`, `NET_RAW` (nmap, scapy, туннели), `SYS_PTRACE` (gdb),
    `DAC_OVERRIDE`/`CHOWN`/`SETUID`/`SETGID` (запись в `/kali-data` и сброс
@@ -156,7 +156,7 @@
 docker run -d --name kali \
   --restart unless-stopped \
   --network pentest-copilot_default \
-  -v /Users/nikita/projects/pentest-copilot/kali-data:/kali-data \
+  -v $HOME/projects/pentest-copilot/kali-data:/kali-data \
   --device /dev/net/tun \
   --cap-drop ALL \
   --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_PTRACE \
@@ -170,8 +170,8 @@ docker run -d --name kali \
 ```
 
 Проверка: `curl -sI http://<LAN-IP>:4200/` не отвечает, `curl -s
-http://127.0.0.1:4200/` отдаёт `200`, `curl -s http://100.76.22.67:4200/` —
-тоже `200`, `ssh -p 4242 root@100.76.22.67` спрашивает пароль (ключей у root
+http://127.0.0.1:4200/` отдаёт `200`, `curl -s http://<tailnet-ip>:4200/` —
+тоже `200`, `ssh -p 4242 root@<tailnet-ip>` спрашивает пароль (ключей у root
 нет). Внутри — `SET`, а не `EMPTY`:
 `docker exec kali awk -F: '$1=="root"{print $2}' /etc/shadow`.
 
@@ -623,7 +623,7 @@ softwareupdate -l
 * **Порты LiveKit открыты в интернет** — иначе не работает WebRTC при
   symmetric NAT. Ограничить по источнику их нельзя.
 * **Kali доступен с других своих устройств через Tailscale** (`socat` на
-  `100.76.22.67` → `127.0.0.1`). Порт в LAN не открыт, но кто получит доступ
+  `<tailnet-ip>` → `127.0.0.1`). Порт в LAN не открыт, но кто получит доступ
   к tailnet — получит и root-пароль-защищённый вход. Пароль лежит в
   `~/kali/root-password.txt` (`600`); для постоянной работы лучше ключ и
   отдельный пользователь, а root-login выключить.
