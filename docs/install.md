@@ -152,11 +152,14 @@ curl -sk --resolve "$D:443:127.0.0.1" "https://$D/" -o /dev/null -w '%{http_code
 
 ## 5. Файрвол macOS
 
-Если он включён, macOS спросит про входящие соединения для процесса Colima
-(`gvproxy`/`limactl`) — разрешить. Проверить:
+Файрвол включён 30.11.2026. В списке разрешённых — `sshd-keygen-wrapper`,
+`ssh` (через него Colima публикует 80/443), `limactl`, `socat` и Tailscale:
+без них после включения отвалятся сайт, SSH и Kali. Если macOS спросит про
+входящие для нового процесса — разрешить. Проверить:
 
 ```bash
 /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate
+/usr/libexec/ApplicationFirewall/socketfilterfw --listapps
 ```
 
 ---
