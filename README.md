@@ -87,6 +87,7 @@ docker compose ps
 |---|---|
 | [docs/install.md](docs/install.md) | установка, перенос с Windows, роутер, файрвол, автозапуск, откат |
 | [docs/operations.md](docs/operations.md) | ежедневные команды, обновления, бэкапы, сертификаты, инвайты |
+| [docs/security.md](docs/security.md) | модель угроз, аудит, чек-лист и регулярные проверки |
 | [docs/soundboard.md](docs/soundboard.md) | саундборд: страница, панель в клиенте, свои звуки |
 | [docs/revcord.md](docs/revcord.md) | мост Discord ↔ Stoat |
 | [docs/client.md](docs/client.md) | десктоп-клиент, автообновление, эмодзи, патч смены статуса |
@@ -121,6 +122,9 @@ curl -s https://mystoat53382472.duckdns.org/soundboard/api/health
 `revcord.env`, `certs/`, `acme/`, `backup/` и логи. В `examples/` лежат только
 шаблоны с заглушками. Если секрет всё же попал в git — считайте его
 скомпрометированным и перевыпустите.
+
+Модель угроз, результаты последнего аудита, чек-лист исправлений и команды для
+регулярных проверок — в [docs/security.md](docs/security.md).
 
 ## Лицензия
 

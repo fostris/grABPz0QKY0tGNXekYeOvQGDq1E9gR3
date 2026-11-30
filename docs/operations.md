@@ -51,6 +51,10 @@ tar czf backup/config-$(date +%F).tgz Revolt.toml secrets.env .env .env.web stoa
 
 Каталог `backup/` в git не попадает.
 
+Для боевого бэкапа этого мало: дамп нужно шифровать до того, как он покинет
+Mac, хранить вне машины и раз в квартал проверять восстановлением. Порядок и
+команды — в [security.md](security.md), раздел «Бэкапов базы нет».
+
 ## Сертификат
 
 Продление — `scripts/certs/renew-cert.sh`, запускается launchd раз в сутки в
