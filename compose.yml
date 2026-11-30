@@ -365,6 +365,18 @@ services:
         source: ./web/changelog.json
         target: /opt/changelog.json
         read_only: true
+      # DeepFilterNet3 as a fourth microphone noise-suppression mode. The
+      # assets (WASM + AudioWorklet, ~18 MB) are copied into dist_injected and
+      # served from /dfn/, so the mode does not depend on jsDelivr like the
+      # upstream `enhanced` (RNNoise) mode does. See docs/voice.md.
+      - type: bind
+        source: ./web/dfn-patch.js
+        target: /opt/dfn-patch.js
+        read_only: true
+      - type: bind
+        source: ./web/dfn
+        target: /opt/dfn
+        read_only: true
     command:
       - /bin/sh
       - -c
@@ -374,6 +386,7 @@ services:
         node /opt/status-patch.js
         node /opt/soundboard-patch.js
         node /opt/i18n-patch.js
+        node /opt/dfn-patch.js
         exec ./node_modules/.bin/sirv dist_injected --port 5000 --single --host
 
   # Caching proxy for unicode emoji. The web build is patched to load them from

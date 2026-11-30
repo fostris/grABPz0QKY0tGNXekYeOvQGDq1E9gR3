@@ -8,3 +8,4 @@
 *.conf text eol=lf
 *.plist text eol=lf
 *.example text eol=lf
+*.wasm binary
