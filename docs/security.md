@@ -62,7 +62,13 @@
 * админ-API Caddy (`2019/tcp`) не опубликован;
 * `invite_only = true`: без кода аккаунт не создать. Пользователей 4,
   `privileged` — только владелец;
-* `secrets.env` и `soundboard.env` — права `600`;
+* `secrets.env`, `soundboard.env`, `revcord.env`, `livekit.yml`, `Revolt.toml`,
+  `.env.web` — права `600`;
+* Kali: без `privileged`, порты только на `127.0.0.1`, вход по паролю (не
+  пустому), доступ с других своих устройств — через Tailscale и `socat`;
+* Ollama слушает только `127.0.0.1:11434`;
+* образы приложения закреплены по версии или digest, кроме
+  `livekit-server:latest` (других тегов проект не публикует);
 * `livekit.yml`, `secrets.env`, `soundboard.env`, `revcord.env`, `certs/`,
   `acme/`, `backup/` и логи исключены из git; в `examples/` только заглушки;
 * десктоп-клиент обновляется только после сверки SHA-256 с `.sha256` из
@@ -74,13 +80,13 @@
 | # | Риск | Уровень | Статус |
 |---|---|---|---|
 | 1 | SSH роутера доступен из интернета (`dropbear_0.48`) | критический | открыт |
-| 2 | Kali: `privileged=true`, ttyd без пароля в LAN | высокий | открыт |
+| 2 | Kali: `privileged=true`, ttyd без пароля в LAN | высокий | **исправлен 30.11.2026** |
 | 3 | Саундборд: открытые эндпоинты, нет лимитов, XSS | высокий | **исправлен 30.11.2026** |
 | 4 | Веб-клиент без HSTS/CSP/анти-clickjacking | средний | **исправлен 30.11.2026** |
 | 5 | `/emoji/*` — прокси в чужой CDN по любому пути | средний | **исправлен 30.11.2026** |
-| 6 | Пароли БД/Rabbit/MinIO, права на конфиги | средний | открыт |
+| 6 | Пароли БД/Rabbit/MinIO, права на конфиги | средний | частично: права `600`; пароли — пакет C |
 | 7 | Бэкапов базы нет | средний | открыт |
-| 8 | Гигиена: firewall, обновления, Ollama, LiveKit, логи | низкий | частично: логи с ротацией, остальное открыто |
+| 8 | Гигиена: firewall, обновления, Ollama, SSH, образы, логи | низкий | частично: Ollama, образы, права, логи закрыты; файрвол, SSH и обновления macOS — за администратором |
 
 ### 1. SSH роутера смотрит в интернет
 
@@ -115,42 +121,63 @@
 
 ### 2. Kali: привилегированный контейнер и ttyd без пароля
 
-Контейнер `kali` запущен с `privileged=true` — это фактически root на хосте
-(Mac Studio). При этом `http://<LAN-IP>:4200` (ttyd) отдаёт `200` без
-авторизации, `9020` тоже слушает LAN, а `4242` проброшен на `22` внутри
-контейнера. Любой, кто попал в Wi-Fi (или в роутер из §1), получает
-интерактивный root-терминал.
+Контейнер `kali` был запущен с `privileged=true` — это фактически root на
+хосте (Mac Studio). При этом `http://<LAN-IP>:4200` (shellinabox) отдавал
+`200` без авторизации, `9020` тоже слушал LAN, а `4242` был проброшен на `22`
+внутри контейнера, и у `root` стоял **пустой пароль**
+(`PermitRootLogin yes`, `PermitEmptyPasswords yes`). Любой, кто попал в Wi-Fi
+(или в роутер из §1), получал интерактивный root-терминал.
 
-Как исправить:
+Что сделано 30.11.2026 (пакет B):
+
+1. Порты только на loopback: `127.0.0.1:4200` (shellinabox),
+   `127.0.0.1:4242 → 22` (sshd), `127.0.0.1:9020`, `127.0.0.1:5901` (VNC),
+   `127.0.0.1:1194/udp` (OpenVPN). Docker не умеет публиковать порт прямо на
+   адрес Tailscale (`cannot assign requested address` — адрес живёт в хостовой
+   сети, а не в Colima), поэтому для доступа с других своих устройств на хосте
+   работает launchd-задание `local.kali-tailnet`: три `socat`, слушающие
+   `100.76.22.67:4200/4242/9020` и пробрасывающие их на `127.0.0.1`.
+2. `--privileged` заменён на `cap_drop: [ALL]` и точечный набор:
+   `NET_ADMIN`, `NET_RAW` (nmap, scapy, туннели), `SYS_PTRACE` (gdb),
+   `DAC_OVERRIDE`/`CHOWN`/`SETUID`/`SETGID` (запись в `/kali-data` и сброс
+   привилегий у shellinabox). Добавлены `no-new-privileges`,
+   `--device /dev/net/tun`, лимиты `--memory 4g --cpus 4 --pids-limit 2048`.
+3. Пустой пароль root заменён на случайный; он лежит в
+   `~/kali/root-password.txt` с правами `600` (в git не попадает). Пароль
+   записан в слой контейнера, поэтому контейнер сохранён как
+   `pentest-copilot-kali:secure`: пересоздание из исходного
+   `pentest-copilot-kali:latest` вернуло бы пустой пароль.
+4. shellinabox требует `SETUID`/`SETGID`: без них он падает на старте
+   (`removeGroupPrivileges(): !setresgid`) и порт 4200 молча не открывается.
+
+Как пересоздать (проверено 30.11.2026):
 
 ```bash
-# 1. Посмотреть, что именно запущено и какие порты проброшены
-docker inspect kali --format '{{.HostConfig.Privileged}} {{json .HostConfig.PortBindings}}'
-docker ps --filter name=kali --format '{{.Names}}\t{{.Ports}}'
-
-# 2. Если контейнер нужен: пересоздать без privileged и только на loopback
-#    (данные лежат в томах, слой контейнера ничего не теряет —
-#    см. scripts/diag/cleanup-ports.sh)
-docker rm -f kali
 docker run -d --name kali \
-  --security-opt no-new-privileges \
-  -p 127.0.0.1:4200:4200 -p 127.0.0.1:9020:9020 -p 127.0.0.1:4242:22 \
-  <образ>
-
-# 3. ttyd — с логином и паролем (или за SSH-туннелем)
-ttyd -c admin:<пароль> -p 4200 bash
+  --restart unless-stopped \
+  --network pentest-copilot_default \
+  -v /Users/nikita/projects/pentest-copilot/kali-data:/kali-data \
+  --device /dev/net/tun \
+  --cap-drop ALL \
+  --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_PTRACE \
+  --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add SETUID --cap-add SETGID \
+  --security-opt no-new-privileges:true --security-opt label=disable \
+  --memory 4g --cpus 4 --pids-limit 2048 \
+  -p 127.0.0.1:4242:22 -p 127.0.0.1:4200:4200 \
+  -p 127.0.0.1:9020:9020 -p 127.0.0.1:5901:5901 \
+  -p 127.0.0.1:1194:1194/udp \
+  pentest-copilot-kali:secure
 ```
 
-Если контейнер нужен редко — проще останавливать его и поднимать по
-необходимости:
+Проверка: `curl -sI http://<LAN-IP>:4200/` не отвечает, `curl -s
+http://127.0.0.1:4200/` отдаёт `200`, `curl -s http://100.76.22.67:4200/` —
+тоже `200`, `ssh -p 4242 root@100.76.22.67` спрашивает пароль (ключей у root
+нет). Внутри — `SET`, а не `EMPTY`:
+`docker exec kali awk -F: '$1=="root"{print $2}' /etc/shadow`.
 
-```bash
-docker stop kali          # порты исчезают вместе с контейнером
-docker start kali         # вернуть, когда действительно нужен
-```
-
-Проверка: `curl -sI http://<LAN-IP>:4200/` должен не отвечать, а
-`curl -sI http://127.0.0.1:4200/` — отвечать.
+Если контейнер нужен редко, его проще останавливать:
+`docker stop kali` (порты исчезают вместе с контейнером), `docker start kali`
+— вернуть.
 
 ### 3. Саундборд
 
@@ -325,8 +352,10 @@ curl -s -o /dev/null -w '%{http_code}\n' "https://$D/emoji/foo/bar.png"         
 * RabbitMQ и MinIO: логин и пароль заданы прямо в `compose.yml`, и эти
   значения **лежат в публичном репозитории** (внутренние порты не опубликованы,
   но пароли уже известны всем);
-* `livekit.yml`, `Revolt.toml`, `.env.web`, `stoat.json` — права `644`, их
-  читает любой процесс и любой локальный пользователь.
+* `livekit.yml`, `Revolt.toml`, `.env.web` имели права `644` — их читал любой
+  процесс и любой локальный пользователь. 30.11.2026 выставлено `600`
+  (у `secrets.env`, `soundboard.env`, `revcord.env` было `600` и раньше).
+  `stoat.json` остаётся `644`: в нём только публичный адрес API.
 
 Как исправить (пакет C, нужен maintenance window):
 
@@ -342,8 +371,8 @@ curl -s -o /dev/null -w '%{http_code}\n' "https://$D/emoji/foo/bar.png"         
    включить `--auth` → перезапустить `api`, `events`, `pushd`,
    `voice-ingress`, `crond`.
 5. Redis: `--requirepass` и пароль в `REDIS_URL`.
-6. Права: `chmod 600 livekit.yml Revolt.toml .env.web stoat.json` (у
-   `secrets.env` и `soundboard.env` уже 600).
+6. Права: `chmod 600 livekit.yml Revolt.toml .env.web` — сделано 30.11.2026.
+   `stoat.json` можно оставить `644`, там нет секретов.
 7. Помнить, что `livekit.yml` читает ещё и `soundboard` — после смены ключа
    перезапустить и его.
 
@@ -352,7 +381,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "https://$D/emoji/foo/bar.png"         
 ```bash
 docker compose exec -T redis redis-cli ping                    # NOAUTH
 docker compose exec -T database mongosh --quiet --eval 'db.adminCommand({listDatabases:1})'  # Unauthorized
-ls -l livekit.yml Revolt.toml .env.web stoat.json              # -rw-------
+ls -l livekit.yml Revolt.toml .env.web                          # -rw-------
 ```
 
 ### 7. Бэкапов базы нет
@@ -360,9 +389,10 @@ ls -l livekit.yml Revolt.toml .env.web stoat.json              # -rw-------
 В `~/stoat/backup` лежат только снимки конфигов
 (`containers-20261127-2359`, `pre-structure-20261129-1821`). Дампа MongoDB
 нет. Один `docker volume rm stoat_db` — и переписка исчезает безвозвратно.
-Диск занят на 79%, при этом 47 ГБ занимают образы Docker, которые можно
-удалить (`docker image prune -a`; после этого откат на старую версию потребует
-повторной загрузки образа).
+Диск занят на 79%, и Docker — не главный потребитель: пакет B уже удалил
+8 ненужных образов и build cache (около 10 ГБ внутри Docker), но `df` на
+хосте не изменился, потому что данные Colima лежат в одном образе VM. Бэкапы
+тоже надо складывать с оглядкой на место: один дамп базы — сотни МБ.
 
 Минимальный набор (пакет C):
 
@@ -400,15 +430,20 @@ age -d -i ~/.age/key.txt "backup/db-$STAMP.gz.age" | gzip -dc | head -c 32 | xxd
 
 ### 8. Гигиена хоста и стека
 
-* **Файрвол macOS выключен.** Включить: `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate on`.
-  После включения macOS спросит про входящие для Colima (`gvproxy`/
-  `limactl`) — разрешить, иначе отвалятся пробросы 80/443.
-* **4 обновления macOS не установлены** (26.7.x/27.0). Обновлять лучше
-  отдельным окном: после перезагрузки проверить `docker compose ps` и
-  `scripts/checks/verify-after-reboot.sh`.
-* **SSH с паролем.** Пока не проверено, что вход по ключу работает,
-  `PasswordAuthentication no` включать нельзя — можно потерять доступ.
-  Порядок: положить ключ (`ssh-copy-id`), проверить вход, затем в
+* **Файрвол macOS выключен, включить может только администратор.**
+  `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate on`.
+  После включения проверить, что сайт и голос живы с телефона в LAN и через
+  Tailscale; входящие для Colima идут от `limactl` (`~/.colima/...`), а
+  проброс портов делает хостовый `ssh`, поэтому при отвале 80/443 добавить
+  их в список разрешённых (`--add <путь> --unblockapp <путь>`,
+  `--listapps`). Статус: `--getglobalstate`.
+* **Обновления macOS не установлены.** `softwareupdate -l` на 30.11.2026
+  не смог связаться с сервером Apple, поэтому ставить через
+  *System Settings → General → Software Update*, отдельным окном. После
+  перезагрузки — `docker compose ps` и `scripts/checks/verify-after-reboot.sh`.
+* **SSH принимает пароль.** Вход по ключу с Windows проверен 30.11.2026
+  (`ssh -o BatchMode=yes -o PreferredAuthentications=publickey macstudio` →
+  `ok`), так что пароль можно выключать. Нужен администратор: создать
   `/etc/ssh/sshd_config.d/100-hardening.conf`:
 
   ```text
@@ -417,33 +452,49 @@ age -d -i ~/.age/key.txt "backup/db-$STAMP.gz.age" | gzip -dc | head -c 32 | xxd
   PermitRootLogin no
   ```
 
-  и `sudo launchctl kickstart -k system/com.openssh.sshd`. Проверить, что
-  старая сессия не закрылась, и только потом выходить.
-* **Ollama слушает `*:11434` без авторизации** — любой в LAN может гонять
-  модели и нагружать Mac. Привязать к loopback:
-
-  ```bash
-  launchctl setenv OLLAMA_HOST 127.0.0.1:11434
-  # для автозапуска — то же в plist/launchd-задании Ollama, затем перезапуск
-  lsof -nP -iTCP:11434 -sTCP:LISTEN     # только 127.0.0.1
-  ```
-
-* **LiveKit v1.9.14** при актуальной ветке v1.13.x. Обновлять вместе с
-  `livekit.yml` и перезапуском `soundboard` (он читает те же ключи).
+  затем `sudo launchctl kickstart -k system/com.openssh.sshd`. Проверить
+  `sshd -T` и новую сессию по ключу, старую не закрывать, пока не убедились.
+* **Ollama слушала `*:11434` без авторизации** — любой в LAN мог гонять
+  модели и нагружать Mac. Привязано к loopback 30.11.2026 через настройку
+  самого приложения: `sqlite3 "~/Library/Application Support/Ollama/db.sqlite"
+  'update settings set expose = 0'`, затем перезапуск Ollama. Переменная
+  `OLLAMA_HOST` через `launchctl setenv` не помогает: приложение запускает
+  `ollama serve` само и перекрывает её. Проверка:
+  `lsof -nP -iTCP:11434 -sTCP:LISTEN` → только `127.0.0.1:11434`.
+* **LiveKit обновлять некуда.** Проект публикует только `latest`; на
+  30.11.2026 digest `latest` совпал с `v1.9.14` (тегов `v1.10+` в
+  `ghcr.io/stoatchat/livekit-server` нет). Оставляем как есть и пересматриваем
+  при следующем релизе Stoat; `livekit.yml` при этом не меняется.
 * **Ротация логов** добавлена в `compose.yml` для всех сервисов
   (`10m` × 3 файла) и применена 30.11.2026 ко всем 18 контейнерам. Следить,
   чтобы `docker system df` не рос за счёт старых контейнеров и образов.
-* **Образы закреплены не все**: Caddy — `docker.io/caddy:2.11.9`; `nginx:alpine`,
-  `mongo:8`, `rabbitmq:4`, `valkey/valkey:9-alpine`, `pgsty/silo` пока по
-  плавающим тегам. `docker compose pull` может незаметно принести мажорное
-  обновление. Зафиксировать остальные — в пакете B, вместе с обновлениями.
+* **Образы закреплены** (30.11.2026): `caddy:2.11.9`,
+  `nginx:1.31.10-alpine`, `mongo:8.3.17`, `rabbitmq:4.4.1`,
+  `valkey/valkey:9.2.1-alpine`, `pgsty/silo` и `pgsty/mc` — по digest
+  (`@sha256:…`, проект публикует только `latest`). `latest` остался только у
+  `livekit-server`, потому что других тегов нет. Загрузка из Docker Hub
+  напрямую виснет — тянуть через `mirror.gcr.io/...`, `compose.yml` при этом
+  не меняется (тег и digest совпадают).
+* **Диск.** 30.11.2026 удалены 8 ненужных образов (alpine, node, python,
+  searxng, старый certbot) и build cache: внутри Docker освободилось около
+  10 ГБ. `df` на хосте не изменился: Docker живёт в образе VM Colima, и файл
+  растёт, но не сжимается сам. Смотреть `docker system df` и размер
+  `~/.colima`; при необходимости — `colima stop && colima delete` (потеря
+  образов и томов, только после бэкапа, пакет C).
 * **`~/stoat` — не git-репозиторий.** Конфиги правятся на месте и дрейфуют.
   Держать копию в git (или `git init` + `git diff` перед каждым деплоем),
   чтобы видеть, что именно изменено.
-* **Старые устройства Tailscale** (`homeassistant` 34 дня, `tecno-spark` 12,
-  `zte-blade` 36) — удалить из админки, чтобы не осталось забытых ключей.
+* **Старые устройства Tailscale**: `homeassistant` (34 дня),
+  `tecno-spark-20c` (12), `zte-blade-a7-2020ru` (36), `desktop-vl21qma` (10).
+  Удалить из админки Tailscale (Machines → ⋯ → Remove), чтобы не осталось
+  забытых ключей. Ждёт подтверждения владельца: устройство может понадобиться.
 * **8 неиспользованных инвайтов** от 28.11.2026 — отозвать лишние
-  (`operations.md`, раздел «Приглашения»).
+  (`operations.md`, раздел «Приглашения»). Тоже ждёт подтверждения.
+* **Вне Stoat в LAN слушают** `Python` на `8080/8501/8888/8990/9749`,
+  docker-порты `3000/7000/8000/8211/8890`, `ARDAgent` `3283`,
+  Steam `27036`, Syncthing `22000`. Это не сервисы Stoat, но файрвол их не
+  закрывает: либо привязать каждый к `127.0.0.1` в его конфиге, либо
+  оставить осознанно (см. «Осознанно принятые риски»).
 * **Нет captcha/подтверждения почты.** При `invite_only` это приемлемо;
   включать captcha имеет смысл только если инвайты начнут утекать.
 
@@ -480,16 +531,25 @@ age -d -i ~/.age/key.txt "backup/db-$STAMP.gz.age" | gzip -dc | head -c 32 | xxd
 `docker compose up -d --no-deps --force-recreate <svc>` нужно пересоздать (или
 перезагрузить) `caddy`.
 
-### Пакет B — хост и LAN (средний риск, часть руками)
+### Пакет B — хост и LAN (средний риск, часть руками) — сделан 30.11.2026, кроме шагов с администратором
 
-- [ ] Kali: без `privileged`, порты на `127.0.0.1`, ttyd с паролем
-- [ ] Ollama на `127.0.0.1:11434`
-- [ ] файрвол macOS включён, Colima разрешён
-- [ ] SSH только по ключу (после проверки ключа)
-- [ ] обновления macOS + проверка после перезагрузки
-- [ ] LiveKit до актуальной ветки
-- [ ] `chmod 600` на конфиги с секретами
-- [ ] удалить старые устройства Tailscale и лишние инвайты
+- [x] Kali: без `privileged`, порты на `127.0.0.1`, пароль root, доступ по
+      Tailscale через `socat`
+- [x] Ollama на `127.0.0.1:11434`
+- [ ] файрвол macOS включён, Colima разрешён — нужен пароль администратора
+- [ ] SSH только по ключу — ключ проверен, осталось применить drop-in
+      (нужен администратор)
+- [ ] обновления macOS + проверка после перезагрузки — нужен администратор
+- [x] LiveKit: проверено, что `latest` = `v1.9.14`; обновлять нечего
+- [x] `chmod 600` на конфиги с секретами
+- [x] закрепить образы (`nginx`, `mongo`, `rabbitmq`, `valkey`, `silo`, `mc`)
+- [x] убрать неиспользуемые образы и build cache
+- [ ] удалить старые устройства Tailscale и лишние инвайты — ждёт
+      подтверждения владельца
+
+Проверка после каждого шага — в тексте §2 и §8; общий контроль:
+`docker ps`, `curl -s -o /dev/null -w '%{http_code}' https://<домен>/`,
+`curl -s -o /dev/null -w '%{http_code}' https://<домен>/api/`.
 
 ### Пакет C — база, секреты, бэкапы (высокий риск, окно обслуживания)
 
@@ -545,15 +605,24 @@ softwareupdate -l
   пользователя `nginx`). Остальные capability сняты, у всех четырёх есть
   `no-new-privileges`. Переход на непривилегированных пользователей — пакет C,
   вместе с правами на bind-монтирования.
-* **Не все образы закреплены**: Caddy закреплён на `2.11.9` (он терминирует
-  TLS), а `nginx:alpine`, `mongo:8`, `rabbitmq:4`, `valkey:9-alpine`,
-  `pgsty/silo` пока ходят по плавающим тегам. Пиннинг остальных — вместе с
-  обновлениями в пакете B, чтобы не менять полстека за один раз.
+* **Образы закреплены по версии или digest**, кроме `livekit-server:latest`:
+  это единственный тег, который публикует проект, и его digest сейчас
+  совпадает с `v1.9.14`. Обновление LiveKit — вместе со следующим релизом
+  Stoat, чтобы не разъехались `livekit.yml` и саундборд.
+* **Прочие LAN-службы Mac** (`Python` на `8080/8501/8888/8990/9749`,
+  docker из других проектов на `3000/7000/8000/8211/8890`, Steam, Syncthing,
+  ARDAgent) остаются доступны в домашней сети. Это не Stoat, и их перенос на
+  loopback сломает сценарии владельца; файрвол macOS, когда его включат,
+  спросит по каждому. Пересмотреть, если в Wi-Fi появятся чужие устройства
+  или гостевая сеть.
 * **Нет captcha и подтверждения почты** — регистрация закрыта инвайтами.
 * **Порты LiveKit открыты в интернет** — иначе не работает WebRTC при
   symmetric NAT. Ограничить по источнику их нельзя.
-* **Kali в LAN** — пока контейнер нужен для работы; после пакета B он
-  доступен только с самого Mac.
+* **Kali доступен с других своих устройств через Tailscale** (`socat` на
+  `100.76.22.67` → `127.0.0.1`). Порт в LAN не открыт, но кто получит доступ
+  к tailnet — получит и root-пароль-защищённый вход. Пароль лежит в
+  `~/kali/root-password.txt` (`600`); для постоянной работы лучше ключ и
+  отдельный пользователь, а root-login выключить.
 * **Роутер Sagemcom без обновлений** — вендор поддержку закончил, прошивку
   не обновить. Компенсация: закрыть WAN-управление (§1) и держать файрвол на
   Mac включённым (пакет B); тогда из интернета виден только Stoat.
@@ -577,3 +646,4 @@ softwareupdate -l
 |---|---|---|
 | 2026-11-30 | внешнее сканирование, аудит хоста, контейнеров, конфигов, саундборда, веб-клиента; этот документ | нет, только чтение |
 | 2026-11-30 | пакет A: защита саундборда (лимиты, семафор, квота, авторизация, тикет SSE, blob-превью, XSS), заголовки Caddy (HSTS, CSP Report-Only, `Permissions-Policy`), SVG-only `emoji-cache`, `no-new-privileges`/`cap_drop`/`read_only`/лимиты/ротация логов в `compose.yml`, Caddy закреплён на 2.11.9 | пересозданы все 18 сервисов (включая `database`, `redis`, `rabbit`, `livekit`, `voice-ingress`, `revcord`); после `rabbit` пересоздан `events` |
+| 2026-11-30 | пакет B: Kali пересоздан без `privileged` (caps, лимиты, порты на loopback, пароль root, доступ по Tailscale через `socat`), Ollama на loopback, `chmod 600` на `livekit.yml`/`Revolt.toml`/`.env.web`, образы закреплены, удалены 8 ненужных образов и build cache | пересозданы `kali` и `emoji-cache`, после `emoji-cache` — `caddy`; остальные сервисы не трогались |

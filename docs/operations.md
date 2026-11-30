@@ -141,6 +141,36 @@ Captcha в конфиге не настроена, поэтому друзьям
 
 ---
 
+## Kali (пентест-контейнер)
+
+Контейнер `kali` живёт вне `compose.yml`: он запущен вручную в сети
+`pentest-copilot_default` с данными в
+`~/projects/pentest-copilot/kali-data`. Образ —
+`pentest-copilot-kali:secure`, а не `:latest`: пароль root выставлен внутри
+слоя образа, и запуск из `:latest` вернул бы пустой пароль.
+
+* Пароль root: `~/kali/root-password.txt` (права `600`). При смене —
+  `docker exec -i kali chpasswd`, затем сохранить новый файл.
+* Порты опубликованы только на `127.0.0.1`: `4200` (shellinabox), `4242→22`
+  (sshd), `9020`, `5901` (VNC), `1194/udp` (OpenVPN).
+* С Windows/телефона доступ идёт через Tailscale: launchd-задание
+  `~/Library/LaunchAgents/local.kali-tailnet.plist` поднимает три `socat` на
+  `100.76.22.67:4200/4242/9020` → `127.0.0.1`. Docker не может слушать адрес
+  Tailscale напрямую. Если IP ноды сменится — поправить `bind=` в plist и
+  `launchctl bootout gui/501/local.kali-tailnet` + `bootstrap` заново.
+
+```bash
+docker ps --filter name=kali                # состояние
+docker logs --tail 20 kali                  # entrypoint: sshd + shellinabox
+launchctl print gui/501/local.kali-tailnet | grep -E 'state|pid'
+curl -s -o /dev/null -w '%{http_code}\n' http://100.76.22.67:4200/
+```
+
+Пересоздание (без `privileged`, с caps и лимитами) — в
+[security.md](security.md), §2. После пересоздания пароль остаётся, потому что
+он в образе `:secure`; если контейнер когда-нибудь удалят вместе с образом,
+пароль придётся задать заново.
+
 ## Уборка после переезда
 
 * `rabbitmq` (остаток мёртвого `spacebar-stack`) остановлен, `restart=no`.
@@ -151,9 +181,9 @@ Captcha в конфиге не настроена, поэтому друзьям
   лежат в томах `pentest-copilot_redis-data` / `pentest-copilot_mongodb-data`,
   а слой самого `kali` занимает 16 КБ, так что пересоздание ничего не теряет.
   Old-конфиги сохранены в `backup/containers-<дата>/*.json`.
-* Kali по-прежнему слушает LAN на `4200` (ttyd/веб) и `9020`, а `4242`
-  проброшен на `22`. Закрыть при желании: пересоздать с
-  `-p 127.0.0.1:4200:4200 -p 127.0.0.1:9020:9020 -p 127.0.0.1:4242:22`.
+* Kali 30.11.2026 пересоздан без `privileged`: caps вместо всего,
+  лимиты, порты только на `127.0.0.1`, пароль root, доступ с других
+  устройств — через Tailscale (раздел «Kali» выше).
 
 ## Скрипты
 

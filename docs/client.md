@@ -111,7 +111,7 @@ aviaclient-desktop.exe --force-server=https://mystoat53382472.duckdns.org
    `serviceWorker.js`: иначе PWA-клиенты с уже установленным service worker
    продолжали бы брать старую копию файла с тем же именем — вечно.
 2. **Caddy**: `route /emoji/*` → `http://emoji-cache:8080`.
-3. **`emoji-cache`** (`nginx:alpine`, конфиг `emoji-cache/nginx.conf`): тянет SVG
+3. **`emoji-cache`** (`nginx:1.31.10-alpine`, конфиг `emoji-cache/nginx.conf`): тянет SVG
    с `static.stoat.chat` по IPv4, с тремя быстрыми попытками, и кладёт в том
    `stoat_emoji` на 30 дней. Дальше файл отдаётся с диска мгновенно, даже когда
    CDN «молчит». Набор `fluent-3d` заменяется на `twemoji` для того же кода:

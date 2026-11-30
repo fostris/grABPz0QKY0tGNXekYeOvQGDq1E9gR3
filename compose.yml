@@ -22,7 +22,9 @@ x-logging: &default-logging
 
 services:
   database:
-    image: docker.io/mongo:8
+    # Pinned to the version that is running: a floating major tag can turn a
+    # routine `docker compose pull` into an unplanned database upgrade.
+    image: docker.io/mongo:8.3.17
     restart: always
     logging: *default-logging
     security_opt:
@@ -37,14 +39,14 @@ services:
       start_period: 10s
 
   redis:
-    image: valkey/valkey:9-alpine
+    image: valkey/valkey:9.2.1-alpine
     restart: always
     logging: *default-logging
     security_opt:
       - no-new-privileges:true
 
   rabbit:
-    image: docker.io/rabbitmq:4
+    image: docker.io/rabbitmq:4.4.1
     restart: always
     logging: *default-logging
     security_opt:
@@ -62,7 +64,9 @@ services:
       start_period: 20s
 
   minio:
-    image: docker.io/pgsty/silo
+    # Digest pin: this project publishes only `latest`, so there is no version
+    # tag to point at.
+    image: docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329
     command: server /data
     volumes:
       - minio:/data
@@ -279,7 +283,7 @@ services:
       - ./certs:/certs:ro
 
   createbuckets:
-    image: docker.io/pgsty/mc
+    image: docker.io/pgsty/mc@sha256:b532278b7a3747dbab6fe45eebb40a653efa704e6758e24e9d9ec54fc96c1800
     logging: *default-logging
     security_opt:
       - no-new-privileges:true
@@ -377,7 +381,7 @@ services:
   # static.stoat.chat once (that CDN stalls for tens of seconds from here, see
   # emoji-cache/nginx.conf) and then serves it from the emoji volume.
   emoji-cache:
-    image: docker.io/nginx:alpine
+    image: docker.io/nginx:1.31.10-alpine
     restart: always
     logging: *default-logging
     security_opt:
