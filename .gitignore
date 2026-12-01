@@ -25,7 +25,7 @@ acme/
 *.keystore
 
 # Backups contain database dumps, service configs and private keys
-backup/
+/backup/
 *.tgz
 *.tar.gz
 

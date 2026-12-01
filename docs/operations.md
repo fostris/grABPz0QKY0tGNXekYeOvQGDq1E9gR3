@@ -59,27 +59,40 @@ docker compose up -d --no-deps --force-recreate caddy
 
 ## Бэкапы
 
-Экспорт устроен для переноса с Windows (WSL), но формат тот же: пять
-`*-<STAMP>.tgz` (config, db, minio, rabbit, certs). Команды:
+Ежедневный бэкап ставится один раз:
 
 ```bash
-scripts/backup/export.sh                 # на старой машине/WSL, печатает STAMP
-# положить пять tgz в корень проекта на Mac, затем:
-scripts/backup/import.sh 20261128-0030
+scripts/setup/setup-backup.sh
 ```
 
-Для регулярного бэкапа без остановки стека достаточно:
+Скрипт создаёт age-ключ `~/.age/key.txt`, пишет `~/.stoat-backup.env`, ставит
+launchd-агент `org.stoat.backup` на **03:30** и сразу делает первый бэкап с
+проверкой восстановлением.
+
+Что делает `scripts/backup/backup.sh`:
+
+* `mongodump --db revolt` в зашифрованный `backup/daily/db-<STAMP>.gz.age`;
+* `tar.gz` конфигов и секретов → `backup/daily/config-<STAMP>.tgz.age`;
+* `age` на публичный ключ, SHA-256 в `SHA256-<STAMP>.txt`;
+* хранит 7 дневных и 4 недельных копии;
+* если в `~/.stoat-backup.env` задан `OFFSITE_DIR`, копирует зашифрованные
+  файлы туда через `rsync`.
+
+Проверка восстановлением:
 
 ```bash
-docker compose exec -T database mongodump --archive --gzip > backup/db-$(date +%F).gz
-tar czf backup/config-$(date +%F).tgz Revolt.toml secrets.env .env .env.web stoat.json assets acme
+scripts/backup/restore-test.sh
 ```
 
-Каталог `backup/` в git не попадает.
+Скрипт расшифровывает последний дамп, проверяет контрольные суммы,
+восстанавливает в отдельную базу `revolt_restore`, сверяет число
+пользователей/каналов/серверов/сообщений и удаляет временную базу.
 
-Для боевого бэкапа этого мало: дамп нужно шифровать до того, как он покинет
-Mac, хранить вне машины и раз в квартал проверять восстановлением. Порядок и
-команды — в [security.md](security.md), раздел «Бэкапов базы нет».
+Логи: `logs/backup.log` и `logs/backup.err.log`. Статус агента:
+`launchctl print gui/$(id -u)/org.stoat.backup`.
+
+`scripts/backup/export.sh` и `import.sh` остаются только для разового
+переноса со старой машины (WSL → Mac), а не для регулярного бэкапа.
 
 ## Сертификат
 
