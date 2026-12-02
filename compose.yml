@@ -334,6 +334,14 @@ services:
         source: ./web/emoji-patch.js
         target: /opt/emoji-patch.js
         read_only: true
+      # The picker preview kept the emoji selected on open (the first custom
+      # emoji, :rofl: on this server) after a search, so results looked broken.
+      # It now follows the filtered list and scrolls back to the first row.
+      # See docs/client.md.
+      - type: bind
+        source: ./web/emoji-picker-patch.js
+        target: /opt/emoji-picker-patch.js
+        read_only: true
       - type: bind
         source: ./web/status-patch.js
         target: /opt/status-patch.js
@@ -405,6 +413,7 @@ services:
       - |
         node inject.js
         node /opt/emoji-patch.js
+        node /opt/emoji-picker-patch.js
         node /opt/status-patch.js
         node /opt/soundboard-patch.js
         node /opt/i18n-patch.js
