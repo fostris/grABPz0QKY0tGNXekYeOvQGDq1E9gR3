@@ -17,9 +17,8 @@
 	# blocks framing, which is safe here because the desktop client loads the
 	# app as a top-level BrowserWindow, not in an iframe. Permissions-Policy
 	# allows only the features the client really uses: microphone and camera
-	# for calls, display-capture for screen sharing. CSP is Report-Only: the
-	# runtime patches in web/ inject code, so violations are collected in the
-	# console first and the policy can be tightened once it stays quiet.
+	# for calls, display-capture for screen sharing. CSP was Report-Only while
+	# the runtime patches in web/ were checked; since 01.12.2026 it is enforced.
 	header {
 		Strict-Transport-Security "max-age=15552000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
@@ -27,7 +26,7 @@
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "geolocation=(), payment=(), usb=(), microphone=(self), camera=(self), display-capture=(self)"
 		Cross-Origin-Opener-Policy "same-origin"
-		Content-Security-Policy-Report-Only "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: data: blob:; worker-src 'self' blob:; frame-src 'self'"
+		Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: data: blob:; worker-src 'self' blob:; frame-src 'self' https:"
 		-Server
 	}
 

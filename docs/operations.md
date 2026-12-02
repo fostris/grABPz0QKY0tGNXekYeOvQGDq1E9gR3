@@ -94,6 +94,21 @@ scripts/backup/restore-test.sh
 `scripts/backup/export.sh` и `import.sh` остаются только для разового
 переноса со старой машины (WSL → Mac), а не для регулярного бэкапа.
 
+## Файрвол и LAN
+
+LAN-доступ к dev-сервисам, ARDAgent и Syncthing discovery закрыт pf-якорем
+`stoat-lan`; loopback и Tailscale разрешены. Установка/обновление:
+
+```bash
+sudo scripts/setup/setup-host-firewall.sh
+sudo pfctl -a stoat-lan -s rules
+```
+
+Скрипт создаёт `/etc/pf.anchors/stoat-lan`, добавляет якорь в `/etc/pf.conf`
+и ставит launchd `org.stoat.firewall`. В LAN остаются только Stoat, Steam
+Remote Play и Palworld; Python-сервисы слушают `127.0.0.1`, Syncthing —
+`100.76.22.67:22000`.
+
 ## Сертификат
 
 Продление — `scripts/certs/renew-cert.sh`, запускается launchd раз в сутки в
