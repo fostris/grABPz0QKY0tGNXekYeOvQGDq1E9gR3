@@ -27,7 +27,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DIR = process.env.I18N_WEB_DIR || "/app/dist_injected";
-const TAG = "i18n-patch-7";
+const TAG = "i18n-patch-8";
 const LOCALE = process.env.I18N_LOCALE || "ru";
 const CATALOG_FILE = process.env.I18N_CATALOG || "/opt/i18n-ru.json";
 const UI_FILE = process.env.I18N_UI || "/opt/i18n-ui.json";
