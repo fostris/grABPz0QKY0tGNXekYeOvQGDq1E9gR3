@@ -1,7 +1,8 @@
 # DeepFilterNet3 assets for the web client
 
 Vendored copies of the browser build used by `web/dfn-patch.js` to add a
-`DeepFilterNet3` microphone noise-suppression mode.
+`DeepFilterNet3` microphone noise-suppression mode and the SoundTouch voice
+changer that the same plugin exposes.
 
 | File | Purpose |
 |---|---|
@@ -10,9 +11,14 @@ Vendored copies of the browser build used by `web/dfn-patch.js` to add a
 | `AudioPipelineWorker.js` | Worker that runs the WASM inference |
 | `deepfilter.wasm` | DeepFilterNet3 model + bindings (16.6 MB) |
 | `rnnoise.wasm` | RNNoise module; the plugin loads both during init |
+| `soundtouch.wasm` | SoundTouch pitch shifter for the voice changer (32 KB) |
 
 Source: <https://www.npmjs.com/package/@cc-livekit/audio-pipeline-plugin>
 (`dist/` of version 1.1.17). The package is Apache-2.0; see `LICENSE`.
+
+`soundtouch.wasm` powers the voice changer and must stay next to
+`AudioPipelineWorklet.js`: the plugin resolves the module from the worklet URL
+(`/dfn/soundtouch.wasm`), not from a separate option.
 
 The DeepFilterNet3 weights and `libDF` are from the upstream
 [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) project, dual

@@ -1,4 +1,5 @@
-// Adds DeepFilterNet3 as a fourth microphone noise-suppression mode.
+// Adds DeepFilterNet3 as a fourth microphone noise-suppression mode and wires
+// the voice changer that the bundled audio-pipeline plugin already ships.
 //
 // The upstream web build already ships a voice processor with three modes:
 // `disabled`, `browser` (native WebRTC constraints) and `enhanced` (an RNNoise
@@ -6,6 +7,13 @@
 // backed by DeepFilterNet3 running in WASM inside a LiveKit TrackProcessor.
 // The WASM/worklet files are copied next to the bundle (see web/dfn/) and are
 // served from our own domain, so the mode does not depend on jsDelivr.
+//
+// The same `@cc-livekit/audio-pipeline-plugin` build contains a SoundTouch
+// pitch shifter (`soundtouch.wasm`, 32 KB). It is exposed as
+// `window.__stoatVoiceChanger` for the panel in web/voice-changer-patch.js:
+// the panel stores `{enabled, pitchSemiTones}` in localStorage, this wrapper
+// feeds it to the pipeline, and pitch changes are applied live through
+// setModuleConfig("soundtouch", ...) without rebuilding the track.
 //
 // What the pass does, in order:
 //   1. copies web/dfn/* into dist_injected/dfn/ so sirv serves /dfn/...;
@@ -27,7 +35,7 @@ const path = require("path");
 
 const DIR = process.env.DFN_WEB_DIR || "/app/dist_injected";
 const SRC = process.env.DFN_SRC_DIR || "/opt/dfn";
-const TAG = "dfn-patch-1";
+const TAG = "dfn-patch-2";
 const MARK = "__stoatDfnPatch";
 
 const SNIPPET = String.raw`(() => {
@@ -36,6 +44,45 @@ const SNIPPET = String.raw`(() => {
 
 	var BASE = "/dfn/";
 	var state = { module: null, failed: false };
+
+	// Shared with web/voice-changer-patch.js. That pass only draws the panel;
+	// all audio decisions stay here, next to the processor that owns them.
+	var VOICE_KEY = "stoatVoiceChanger";
+	var PRESETS = { original: 0, goddess: 4, loli: 12, uncle: -4, monster: -10 };
+	var voice = { enabled: false, pitchSemiTones: 0 };
+	var voiceRef = { dfn: null, settings: null, pending: false };
+	var voiceTimer = null;
+
+	function clampPitch(value) {
+		var n = Number(value);
+		if (!Number.isFinite(n)) n = 0;
+		return Math.max(-12, Math.min(12, Math.round(n)));
+	}
+
+	function normalizeVoice(raw) {
+		var pitch = raw && raw.pitchSemiTones != null
+			? raw.pitchSemiTones
+			: raw && raw.preset != null && PRESETS[raw.preset] != null
+				? PRESETS[raw.preset]
+				: voice.pitchSemiTones;
+		return { enabled: Boolean(raw && raw.enabled), pitchSemiTones: clampPitch(pitch) };
+	}
+
+	function readVoice() {
+		try {
+			var raw = JSON.parse(localStorage.getItem(VOICE_KEY) || "null");
+			if (raw && typeof raw === "object") voice = normalizeVoice(raw);
+		} catch (e) {}
+		return voice;
+	}
+
+	function saveVoice() {
+		try { localStorage.setItem(VOICE_KEY, JSON.stringify(voice)); } catch (e) {}
+	}
+
+	function voiceConfig() {
+		return { enabled: voice.enabled, pitchSemiTones: voice.pitchSemiTones };
+	}
 
 	function loadModule() {
 		if (!state.module) {
@@ -51,6 +98,123 @@ const SNIPPET = String.raw`(() => {
 		return String(settings && settings.noiseSupression) === "deepfilter" && !state.failed;
 	}
 
+	// The pipeline must also run when the voice changer is on: SoundTouch lives
+	// inside it, so the CEe fallback would silently drop the effect.
+	function pipelineWanted(settings) {
+		return wanted(settings) || (voice.enabled && !state.failed);
+	}
+
+	function denoiseStage(settings) {
+		return String(settings && settings.noiseSupression) === "deepfilter"
+			? "deepfilternet"
+			: "rnnoise";
+	}
+
+	// "browser" and "disabled" mean "no neural denoise"; the pipeline still
+	// runs for the voice changer, with its denoise stage switched off.
+	function denoiseOff(settings) {
+		var mode = String(settings && settings.noiseSupression);
+		return mode === "disabled" || mode === "browser";
+	}
+
+	// LiveKit adopts processor.processedTrack only when the local track is
+	// restarted. The panel calls this when the toggle changes which processor
+	// must run; pitch changes alone are applied live.
+	function restartMic() {
+		var room = window.__stoatRoom;
+		if (!room || String(room.state || "") !== "connected") return false;
+		var participant = room.localParticipant;
+		if (!participant) return false;
+		var publication = null;
+		try {
+			if (typeof participant.getTrackPublication === "function") {
+				publication = participant.getTrackPublication("microphone");
+			}
+		} catch (e) {}
+		if (!publication && participant.trackPublications) {
+			participant.trackPublications.forEach(function (item) {
+				if (publication) return;
+				if (String(item && item.source) === "microphone") publication = item;
+			});
+		}
+		var track = publication && (publication.audioTrack || publication.track);
+		if (!track || typeof track.restartTrack !== "function") return false;
+		try {
+			track.restartTrack();
+			voiceRef.pending = true;
+			// Do not leave the panel on "restarting" forever if the track
+			// restart is skipped (for example while the mic is muted).
+			var pendingTimer = setTimeout(function () { voiceRef.pending = false; }, 4000);
+			if (pendingTimer && typeof pendingTimer.unref === "function") pendingTimer.unref();
+			return true;
+		} catch (e) {
+			return false;
+		}
+	}
+
+	function pushVoice() {
+		var dfn = voiceRef.dfn;
+		if (!dfn || typeof dfn.setModuleConfig !== "function") return;
+		try {
+			var result = dfn.setModuleConfig("soundtouch", voiceConfig());
+			if (result && typeof result.catch === "function") result.catch(function () {});
+		} catch (e) {}
+	}
+
+	function schedulePush() {
+		if (voiceTimer) clearTimeout(voiceTimer);
+		voiceTimer = setTimeout(function () {
+			voiceTimer = null;
+			pushVoice();
+		}, 80);
+	}
+
+	window.__stoatVoiceChanger = {
+		get: function () {
+			return { enabled: voice.enabled, pitchSemiTones: voice.pitchSemiTones };
+		},
+		set: function (patch) {
+			var wasEnabled = voice.enabled;
+			voice = normalizeVoice(Object.assign({}, voice, patch || {}));
+			saveVoice();
+			if (!voiceRef.dfn) {
+				// Outside the pipeline only a toggle changes which processor
+				// must run; a pitch change is picked up when it is built.
+				if (voice.enabled !== wasEnabled) restartMic();
+				return window.__stoatVoiceChanger.get();
+			}
+			if (!voice.enabled && !wanted(voiceRef.settings || {})) {
+				restartMic();
+				return window.__stoatVoiceChanger.get();
+			}
+			schedulePush();
+			return window.__stoatVoiceChanger.get();
+		},
+		status: function () {
+			return {
+				available: !state.failed,
+				pipeline: Boolean(voiceRef.dfn),
+				active: Boolean(voiceRef.dfn && voice.enabled),
+				pending: voiceRef.pending,
+			};
+		},
+		restartMic: restartMic,
+		_attach: function (dfn, settings) {
+			voiceRef.dfn = dfn;
+			voiceRef.settings = settings;
+			voiceRef.pending = false;
+			if (voice.enabled) pushVoice();
+		},
+		_detach: function (dfn) {
+			if (!dfn || voiceRef.dfn === dfn) {
+				voiceRef.dfn = null;
+				voiceRef.pending = false;
+			}
+		},
+	};
+
+	readVoice();
+
 	class StoatDfnProcessor {
 		constructor(settings, CEe) {
 			this.name = "stoat-voice-processor";
@@ -62,13 +226,16 @@ const SNIPPET = String.raw`(() => {
 			this._ctx = null;
 			this._mode = null;
 			this._gain = null;
+			this._stage = null;
+			this._denoiseOff = null;
 
 			// No settings watcher is needed here. The client restarts the
 			// microphone track whenever noiseSupression changes (its settings
 			// effect calls restartTrack()), and LiveKit then calls restart()
 			// below and adopts the new processedTrack for the sender. A switch
 			// therefore crosses this class's restart, which tears down one
-			// pipeline and builds the other.
+			// pipeline and builds the other. The voice changer toggle does the
+			// same through window.__stoatVoiceChanger.restartMic().
 		}
 
 		_teardownGain() {
@@ -87,8 +254,8 @@ const SNIPPET = String.raw`(() => {
 		// TrackProcessor has no gain stage, so feed it through a GainNode and
 		// keep that node in sync with the settings slider.
 		_buildGain(ctx, track) {
-			if (!ctx) throw new Error("no AudioContext for DeepFilterNet3");
-			if (!track) throw new Error("no microphone track for DeepFilterNet3");
+			if (!ctx) throw new Error("no AudioContext for the audio pipeline");
+			if (!track) throw new Error("no microphone track for the audio pipeline");
 			var source = ctx.createMediaStreamSource(new MediaStream([track]));
 			var gain = ctx.createGain();
 			var value = Number(this.settings.inputVolume);
@@ -108,6 +275,7 @@ const SNIPPET = String.raw`(() => {
 		async _stop() {
 			this._teardownGain();
 			if (this._dfn) {
+				if (window.__stoatVoiceChanger) window.__stoatVoiceChanger._detach(this._dfn);
 				try { await this._dfn.destroy(); } catch (e) {}
 				this._dfn = null;
 			}
@@ -116,6 +284,8 @@ const SNIPPET = String.raw`(() => {
 				this._ce = null;
 			}
 			this._mode = null;
+			this._stage = null;
+			this._denoiseOff = null;
 			this.processedTrack = undefined;
 			this._ctx = null;
 		}
@@ -147,8 +317,12 @@ const SNIPPET = String.raw`(() => {
 
 		async _startDfn(opts) {
 			var ctx = opts.audioContext || this._ctx;
-			if (!ctx) throw new Error("no AudioContext for DeepFilterNet3");
+			if (!ctx) throw new Error("no AudioContext for the audio pipeline");
 			this._ctx = ctx;
+
+			var stage = denoiseStage(this.settings);
+			var denoiseOff = denoiseOff(this.settings);
+			var soundTouch = voiceConfig();
 
 			var mod = await loadModule();
 			var ProcClass = mod && mod.AudioPipelineTrackProcessor;
@@ -158,8 +332,11 @@ const SNIPPET = String.raw`(() => {
 			var dfn = new ProcClass({
 				workletUrl: BASE + "AudioPipelineWorklet.js",
 				workerUrl: BASE + "AudioPipelineWorker.js",
-				stages: { denoise: "deepfilternet" },
-				moduleConfigs: { deepfilternet: { attenLimDb: 100, postFilterBeta: 0 } },
+				stages: { denoise: stage },
+				moduleConfigs: {
+					deepfilternet: { attenLimDb: 100, postFilterBeta: 0 },
+					soundtouch: soundTouch,
+				},
 			});
 			try {
 				await dfn.init({
@@ -169,6 +346,7 @@ const SNIPPET = String.raw`(() => {
 					localTrack: opts.localTrack,
 					audioContext: ctx,
 				});
+				if (denoiseOff) await dfn.setDenoiseEnabled(false);
 			} catch (e) {
 				this._teardownGain();
 				try { await dfn.destroy(); } catch (e2) {}
@@ -176,20 +354,25 @@ const SNIPPET = String.raw`(() => {
 			}
 			this._dfn = dfn;
 			this._mode = "dfn";
+			this._stage = stage;
+			this._denoiseOff = denoiseOff;
 			this.processedTrack = dfn.processedTrack;
+			if (window.__stoatVoiceChanger) {
+				window.__stoatVoiceChanger._attach(dfn, this.settings);
+			}
 		}
 
 		async init(opts) {
 			await this._stop();
 			if (opts.audioContext) this._ctx = opts.audioContext;
-			if (wanted(this.settings)) {
+			if (pipelineWanted(this.settings)) {
 				try {
 					await this._startDfn(opts);
 					return;
 				} catch (e) {
 					state.failed = true;
 					console.warn(
-						"[dfn] DeepFilterNet3 could not start; the built-in processor is used instead:",
+						"[dfn] audio pipeline could not start; the built-in processor is used instead:",
 						e,
 					);
 				}
@@ -210,18 +393,29 @@ const SNIPPET = String.raw`(() => {
 			// Stay on the plain gain track when the built-in processor already
 			// failed: retrying it would re-fetch RNNoise from the same CDN on
 			// every echo-cancellation/AGC change and stall the mic restart.
-			var target = wanted(this.settings)
+			var target = pipelineWanted(this.settings)
 				? "dfn"
 				: this._mode === "pass"
 					? "pass"
 					: "ce";
-			if (
-				this._mode === target &&
-				(target === "pass" || (target === "ce" ? this._ce : this._dfn))
-			) {
-				if (target === "dfn") {
-					this._teardownGain();
-					var track = this._buildGain(this._ctx, opts.track);
+
+			if (target === "dfn") {
+				var stage = denoiseStage(this.settings);
+				var denoiseOff = denoiseOff(this.settings);
+				// A change of the denoise stage or of the "browser/disabled"
+				// switch cannot be applied to a running pipeline; rebuild it.
+				if (
+					this._mode !== "dfn" ||
+					!this._dfn ||
+					this._stage !== stage ||
+					this._denoiseOff !== denoiseOff
+				) {
+					await this.init(opts);
+					return;
+				}
+				this._teardownGain();
+				var track = this._buildGain(this._ctx, opts.track);
+				try {
 					await this._dfn.restart({
 						track: track,
 						kind: opts.kind,
@@ -230,24 +424,38 @@ const SNIPPET = String.raw`(() => {
 						audioContext: this._ctx,
 					});
 					this.processedTrack = this._dfn.processedTrack;
-				} else if (target === "pass") {
-					this._teardownGain();
-					this.processedTrack = this._buildGain(this._ctx, opts.track);
-				} else {
-					try {
-						await this._ce.restart(opts);
-						this.processedTrack = this._ce.processedTrack;
-					} catch (e) {
-						console.warn(
-							"[dfn] built-in voice processor restart failed; using a plain gain track:",
-							e,
-						);
-						await this._stop();
-						await this._startPass(opts);
+					if (window.__stoatVoiceChanger) {
+						window.__stoatVoiceChanger._attach(this._dfn, this.settings);
 					}
+				} catch (e) {
+					console.warn("[dfn] audio pipeline restart failed; rebuilding the processor:", e);
+					await this.init(opts);
 				}
 				return;
 			}
+
+			if (target === "pass" && this._mode === "pass") {
+				this._teardownGain();
+				this.processedTrack = this._buildGain(this._ctx, opts.track);
+				return;
+			}
+
+			if (target === "ce" && this._mode === "ce" && this._ce) {
+				try {
+					await this._ce.restart(opts);
+					this.processedTrack = this._ce.processedTrack;
+					return;
+				} catch (e) {
+					console.warn(
+						"[dfn] built-in voice processor restart failed; using a plain gain track:",
+						e,
+					);
+					await this._stop();
+					await this._startPass(opts);
+					return;
+				}
+			}
+
 			await this.init(opts);
 		}
 
@@ -280,6 +488,9 @@ const destDir = path.join(DIR, "dfn");
 fs.rmSync(destDir, { recursive: true, force: true });
 fs.cpSync(SRC, destDir, { recursive: true });
 console.log(`dfn patch: assets copied to ${destDir}`);
+if (!fs.existsSync(path.join(destDir, "soundtouch.wasm"))) {
+	console.log("dfn patch: WARNING soundtouch.wasm is missing, the voice changer will not start");
+}
 
 // 2. Patch the entry bundle.
 const assetsDir = path.join(DIR, "assets");
