@@ -1,0 +1,19 @@
+{
+  "name": "stoat-invites",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Invite management for Stoat: owner-only API, expiry and use limits enforced before account creation.",
+  "license": "AGPL-3.0-only",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "mongodb": "6.22.0"
+  }
+}

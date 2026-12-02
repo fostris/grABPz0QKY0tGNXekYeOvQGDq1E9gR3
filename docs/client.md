@@ -299,6 +299,32 @@ docker logs stoat-web-1 | grep 'overlay patch'
 
 ---
 
+## Управление инвайтами
+
+Владелец инстанса видит в клиенте зелёную кнопку **🎟** рядом с кнопкой
+саундборда. Панель показывает коды, их срок и счётчик использований, умеет
+создавать, копировать и отзывать коды. Остальные пользователи кнопки не видят:
+`web/invites-patch.js` спрашивает `/invites/api/me` и скрывает интерфейс, если
+сессия не `privileged`; сервис `invites` проверяет это ещё раз на каждом
+запросе.
+
+Патч устроен как `soundboard-patch.js`: IIFE в начале бандла, панель в shadow
+root, токен из `localStorage.auth`. Регистрация проходит через тот же сервис —
+подробности в [docs/operations.md](operations.md#приглашения).
+
+Проверка после деплоя:
+
+```bash
+docker logs stoat-web-1 | grep 'invites patch'
+curl -s https://mystoat53382472.duckdns.org/invites/api/health
+```
+
+В консоли клиента: `window.__stoatInvitesPatch === true`. Если правили
+`web/invites-patch.js`, увеличьте `TAG` (сейчас `invites-patch-1`), иначе
+service worker может отдать старый бандл.
+
+---
+
 ## Без сообщений о звонках в чате
 
 API создаёт на каждый голосовой звонок системное сообщение `call_started` и

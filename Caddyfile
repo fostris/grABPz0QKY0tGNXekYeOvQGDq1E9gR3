@@ -49,6 +49,14 @@
 		}
 	}
 
+	# Registration goes through the invites service first: it checks expiry and
+	# the use counter, atomically takes one use, then forwards the unchanged
+	# request to the API. Placed before /api* because routes are evaluated in
+	# order.
+	route /api/auth/account/create {
+		reverse_proxy http://invites:8100
+	}
+
 	route /api* {
 		uri strip_prefix /api
 		reverse_proxy http://api:14702 {
@@ -102,6 +110,11 @@
 	# itself, so the prefix is passed through unchanged.
 	route /soundboard* {
 		reverse_proxy http://soundboard:8099
+	}
+
+	# Invite management API and the in-client panel (same origin as Stoat).
+	route /invites* {
+		reverse_proxy http://invites:8100
 	}
 
 	# Unicode emoji are <img> requests to https://static.stoat.chat/emoji/...

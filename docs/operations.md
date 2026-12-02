@@ -118,26 +118,90 @@ openssl x509 -in certs/live/mystoat53382472.duckdns.org/fullchain.pem -noout -da
 invite_only = true
 ```
 
-Поэтому новый аккаунт без кода не создать. Код — документ в `account_invites`;
-API помечает его `used = true` и записывает `claimed_by`, то есть код
-одноразовый.
+Поэтому новый аккаунт без кода не создать.
 
-Создать код:
+### Панель в клиенте
+
+Владелец инстанса (`privileged`) видит в клиенте зелёную кнопку **🎟** рядом
+с кнопкой саундборда. В панели можно:
+
+* посмотреть все коды: свободен / частично использован / использован / истёк,
+  счётчик использований, срок, кто использовал и заметку;
+* создать от 1 до 20 кодов, задать лимит использований на код (1–100) и срок
+  жизни (бессрочно, 1 час, 24 часа, 7 или 30 дней);
+* скопировать один код, весь список или готовый текст приглашения;
+* отозвать свободный код или удалить старый.
+
+Панель — это патч `web/invites-patch.js`; данные и проверки — сервис
+`invites` в `compose.yml`. Остальные участники кнопки не видят, а сервис всё
+равно отвечает им `403`.
+
+Если у владельца в базе нет флага `privileged`, кнопки не будет. Проверить и
+выдать его (подставьте свой username):
+
+```bash
+docker compose exec -T database mongosh --quiet revolt \
+  --eval 'db.users.updateOne({username: "fostris"}, {$set: {privileged: true}})'
+```
+
+После этого владельцу нужно перелогиниться или перезагрузить клиент.
+
+### Как это работает
+
+API v0.16.5 знает только `used` и `claimed_by`, причём **не проверяет
+`used`**: без прослойки один код можно было бы использовать сколько угодно
+раз. Поэтому Caddy отправляет `POST /api/auth/account/create` в `invites`, а
+тот:
+
+1. атомарно занимает одно использование (`$inc: {uses: 1}`) с проверкой
+   `expires_at` и `uses < max_uses`;
+2. передаёт исходный запрос в API;
+3. откатывает счётчик, если API ответил ошибкой.
+
+Поэтому при недоступном сервисе `invites` регистрация тоже недоступна — это
+осознанный выбор в пользу точных лимитов.
+
+Дополнительные поля документа: `uses`, `max_uses`, `expires_at`, `created_at`,
+`created_by`, `note`. API их игнорирует и при успехе обновляет только
+`used`/`claimed_by`. Старые коды без счётчиков считаются одноразовыми и
+бессрочными; сервис при старте проставляет им `uses`/`max_uses`.
+
+### Проверка и обслуживание
 
 ```bash
 cd ~/stoat
-docker compose exec -T database mongosh --quiet revolt \
-  --eval 'db.account_invites.insertOne({_id: "код-приглашения", used: false, claimed_by: null})'
+docker compose ps invites
+docker compose logs --tail=50 invites
+curl -s https://mystoat53382472.duckdns.org/invites/api/health   # {"ok":true}
 ```
 
-Посмотреть все коды и их состояние:
+После изменения `invites/server.js` или `web/invites-patch.js`:
+
+```bash
+docker compose up -d --build invites web
+```
+
+Патч веб-клиента применяется при старте контейнера `web`; клиенту нужен полный
+перезапуск или закрытие всех вкладок, чтобы обновился service worker.
+
+### Команды на случай отказа панели
+
+Коды можно создать и напрямую, но без срока и счётчика они будут одноразовыми
+и бессрочными:
 
 ```bash
 docker compose exec -T database mongosh --quiet revolt \
-  --eval 'db.account_invites.find().toArray().forEach(d => print(d._id + "  used=" + d.used))'
+  --eval 'db.account_invites.insertOne({_id: "код-приглашения", used: false, claimed_by: null, uses: 0, max_uses: 1, created_at: new Date()})'
 ```
 
-Удалить неиспользованный код (например, если человек не пришёл):
+Посмотреть состояние:
+
+```bash
+docker compose exec -T database mongosh --quiet revolt \
+  --eval 'db.account_invites.find().toArray().forEach(d => print(d._id + "  used=" + d.used + "  uses=" + (d.uses ?? 0) + "/" + (d.max_uses ?? 1)))'
+```
+
+Удалить код:
 
 ```bash
 docker compose exec -T database mongosh --quiet revolt \
@@ -208,7 +272,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://<tailnet-ip>:4200/
 | `scripts/certs/` | сертификаты, Caddyfile |
 | `scripts/checks/` | проверки после установки и перезагрузки |
 | `scripts/diag/` | разовая диагностика (исторические скрипты) |
-| `scripts/invites/` | создание и просмотр инвайт-кодов |
+| `scripts/invites/` | резервное создание кодов без панели (устаревший способ) |
 
 Все скрипты сами переходят в корень проекта, поэтому запускать их можно из
 любого каталога.

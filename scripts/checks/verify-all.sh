@@ -7,13 +7,14 @@ D=mystoat53382472.duckdns.org
 c() { curl -sk -m 30 --resolve "$D:443:127.0.0.1" "$@"; }
 
 echo "=== services"
-docker compose ps --format 'table {{.Service}}\t{{.Status}}' | grep -E 'SERVICE|web|emoji-cache|caddy|api|events'
+docker compose ps --format 'table {{.Service}}\t{{.Status}}' | grep -E 'SERVICE|web|emoji-cache|caddy|api|events|invites'
 
 echo
 echo "=== endpoints"
 c -o /dev/null -w 'root=%{http_code}  ' "https://$D/"
 c -o /dev/null -w 'api=%{http_code}  ' "https://$D/api/"
-c -o /dev/null -w 'ws=%{http_code}\n' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "https://$D/ws"
+c -o /dev/null -w 'ws=%{http_code}  ' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "https://$D/ws"
+c -o /dev/null -w 'invites=%{http_code}\n' "https://$D/invites/api/health"
 
 echo
 echo "=== 15 emoji through our domain (mixed packs, sequences)"

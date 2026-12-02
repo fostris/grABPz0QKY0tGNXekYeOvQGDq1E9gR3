@@ -525,6 +525,53 @@ services:
       - livekit
       - redis
 
+  # Invite management and the registration gate.
+  #
+  # The API only stores `used`/`claimed_by` and never checks them, so this
+  # service sits in front of POST /auth/account/create (see Caddyfile) and
+  # atomically consumes one use before forwarding the request. It also serves
+  # the owner-only endpoints used by the in-client panel. Extra fields on
+  # `account_invites` are ignored by the API. MongoDB is local to the compose
+  # network and has no published port.
+  invites:
+    build:
+      context: ./invites
+    restart: always
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+          pids: 64
+    environment:
+      PORT: 8100
+      API_URL: http://api:14702
+      MONGO_URL: mongodb://database:27017
+      MONGO_DB: revolt
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8100/invites/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      database:
+        condition: service_healthy
+      api:
+        condition: service_started
+
   # Discord <-> Stoat bridge (https://github.com/mayudev/revcord).
   #
   # It talks to Discord and to our own API through Caddy, so no ports are

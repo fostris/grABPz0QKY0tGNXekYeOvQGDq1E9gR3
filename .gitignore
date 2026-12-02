@@ -33,6 +33,9 @@ acme/
 tmp-*.sh
 *.log
 
+# Node dependencies (soundboard, invites)
+node_modules/
+
 # OS / editor
 .DS_Store
 Thumbs.db

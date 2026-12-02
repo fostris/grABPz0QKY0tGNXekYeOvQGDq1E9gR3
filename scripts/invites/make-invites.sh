@@ -22,7 +22,7 @@ JS='/tmp/invites.js'
 printf 'const codes = [' >> "$JS"
 for c in "${CODES[@]}"; do printf '"%s",' "$c" >> "$JS"; done
 printf '];\n' >> "$JS"
-printf 'codes.forEach(c => db.account_invites.insertOne({_id: c, used: false, claimed_by: null}));\n' >> "$JS"
+printf 'codes.forEach(c => db.account_invites.insertOne({_id: c, used: false, claimed_by: null, uses: 0, max_uses: 1, created_at: new Date(), note: "scripts/invites"}));\n' >> "$JS"
 printf 'print("total=" + db.account_invites.countDocuments({}));\n' >> "$JS"
 
 docker compose exec -T database mongosh --quiet revolt < "$JS" 2>&1 | grep -v '^$'
